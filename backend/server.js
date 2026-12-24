@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { env } from './config/env.js';
-import { connectDB } from './config/db.js';
+import { ensureDB } from './config/db.js';
 import { securityHeaders, rateLimit } from './middleware/security.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 
@@ -29,10 +29,25 @@ const app = express();
 // Respect Cloudflare Tunnel / reverse proxy headers for accurate client IPs
 app.set('trust proxy', 1);
 
+const isVercel = Boolean(process.env.VERCEL);
+
+const allowedOrigins = [
+  ...env.clientOrigin.split(',').map((s) => s.trim()).filter(Boolean),
+  ...(process.env.VERCEL_URL ? [`https://${process.env.VERCEL_URL}`] : []),
+  ...(process.env.VERCEL_PROJECT_PRODUCTION_URL
+    ? [`https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`]
+    : []),
+];
+
 app.use(securityHeaders);
 app.use(
   cors({
-    origin: env.isProduction ? env.clientOrigin.split(',').map((s) => s.trim()) : true,
+    origin: env.isProduction
+      ? (origin, callback) => {
+          if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+          return callback(null, false);
+        }
+      : true,
     credentials: true,
     exposedHeaders: ['Content-Disposition'],
   })
@@ -51,6 +66,16 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+app.use('/api', async (req, _res, next) => {
+  if (req.path === '/health') return next();
+  try {
+    await ensureDB();
+    return next();
+  } catch (err) {
+    return next(err);
+  }
+});
+
 app.use('/api/auth', authRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/brokers', brokerRoutes);
@@ -67,14 +92,16 @@ app.use('/api/activity-logs', activityLogRoutes);
 app.use('/api/trading', tradingRoutes);
 app.use('/api/admin', adminRoutes);
 
-// Serve built ARTHX React frontend on http://localhost:5000
+// Serve built ARTHX React frontend on http://localhost:5000 (not used on Vercel)
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cfAssetsDir = path.resolve(__dirname, '../frontend/.cloudflare/output/v1/workers/default/assets');
 const distAssetsDir = path.resolve(__dirname, '../frontend/dist');
-const frontendDir = fs.existsSync(path.join(cfAssetsDir, 'index.html'))
-  ? cfAssetsDir
-  : fs.existsSync(path.join(distAssetsDir, 'index.html'))
-  ? distAssetsDir
+const frontendDir = !isVercel
+  ? fs.existsSync(path.join(cfAssetsDir, 'index.html'))
+    ? cfAssetsDir
+    : fs.existsSync(path.join(distAssetsDir, 'index.html'))
+    ? distAssetsDir
+    : null
   : null;
 
 if (frontendDir) {
@@ -90,7 +117,7 @@ app.use(errorHandler);
 
 async function start() {
   try {
-    await connectDB();
+    await ensureDB();
     app.listen(env.port, '0.0.0.0', () => {
       console.log(`ARTHX running on http://localhost:${env.port} (LAN: http://0.0.0.0:${env.port})`);
       if (frontendDir) console.log(`Serving frontend from: ${frontendDir}`);
@@ -101,4 +128,8 @@ async function start() {
   }
 }
 
-start();
+if (!isVercel) {
+  start();
+}
+
+export default app;

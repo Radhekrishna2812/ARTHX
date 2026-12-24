@@ -56,6 +56,18 @@ export async function connectDB() {
   }
 }
 
+let initPromise = null;
+
+export async function ensureDB() {
+  if (!initPromise) {
+    initPromise = connectDB().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  return initPromise;
+}
+
 export async function closeDB() {
   if (pool) {
     await pool.end();
