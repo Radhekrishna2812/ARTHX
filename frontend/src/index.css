@@ -1,0 +1,133 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #F3F6FA;
+  --surface: #FFFFFF;
+  --surface-elevated: #EDF2F8;
+  --nav: #FFFFFF;
+  --border: #DCE3EE;
+  --text: #0F172A;
+  --text-muted: #475569;
+  --accent: #16C784;
+  --accent-dim: rgba(22, 199, 132, 0.12);
+  --negative: #EA3943;
+  --negative-dim: rgba(234, 57, 67, 0.12);
+  --primary: #101827;
+}
+
+.dark {
+  --bg: #0B1220;
+  --surface: #151F30;
+  --surface-elevated: #172338;
+  --nav: #101827;
+  --border: rgba(148, 163, 184, 0.14);
+  --text: #F5F7FA;
+  --text-muted: #94A3B8;
+  --accent: #16C784;
+  --accent-dim: rgba(22, 199, 132, 0.14);
+  --negative: #EA3943;
+  --negative-dim: rgba(234, 57, 67, 0.14);
+  --primary: #101827;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: 'Inter', 'Manrope', system-ui, -apple-system, sans-serif;
+  }
+
+  body {
+    background-color: var(--bg);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+    transition: background-color 0.25s ease, color 0.25s ease;
+  }
+}
+
+@layer components {
+  .arthx-card {
+    background-color: var(--surface);
+    border: 1px solid var(--border);
+    @apply rounded-2xl transition-all duration-200;
+  }
+
+  .arthx-card-hover:hover {
+    border-color: rgba(22, 199, 132, 0.35);
+    transform: translateY(-2px);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
+  }
+
+  .arthx-input {
+    background-color: var(--surface-elevated);
+    border: 1px solid var(--border);
+    color: var(--text);
+    @apply w-full rounded-xl px-4 py-2.5 text-sm outline-none transition-all duration-150;
+  }
+
+  .arthx-input::placeholder {
+    color: var(--text-muted);
+    opacity: 0.7;
+  }
+
+  .arthx-input:focus {
+    border-color: #16C784;
+    box-shadow: 0 0 0 3px rgba(22, 199, 132, 0.16);
+  }
+
+  .arthx-btn-primary {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl bg-[#16C784] px-5 py-2.5 text-sm font-semibold text-[#062116] transition-all duration-200 hover:bg-[#14b578] hover:shadow-glow active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  .arthx-btn-secondary {
+    background-color: var(--surface-elevated);
+    border: 1px solid var(--border);
+    color: var(--text);
+    @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium transition-all duration-200 hover:border-[#16C784]/50 disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  .arthx-btn-danger {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl bg-[#EA3943]/15 border border-[#EA3943]/30 px-4 py-2 text-sm font-semibold text-[#EA3943] transition-all duration-200 hover:bg-[#EA3943] hover:text-white disabled:opacity-50;
+  }
+
+  .arthx-label {
+    color: var(--text-muted);
+    @apply block text-xs font-semibold uppercase tracking-wider mb-1.5;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.arthx-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.06) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.06) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+.ticker-wrap:hover .ticker-track {
+  animation-play-state: paused;
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(22, 199, 132, 0.55);
+}
