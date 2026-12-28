@@ -5,6 +5,7 @@ import { useToast } from '../../context/ToastContext.jsx';
 import Modal from '../../components/common/Modal.jsx';
 import { LoadingSpinner, ErrorBanner } from '../../components/common/StateFeedback.jsx';
 import { formatCurrency, formatSignedCurrency, formatPercent, formatDateTime } from '../../utils/formatters.js';
+import { useLiveSync } from '../../utils/liveSync.js';
 
 export default function AdminUsersPage() {
   const toast = useToast();
@@ -17,9 +18,11 @@ export default function AdminUsersPage() {
   const [walletTarget, setWalletTarget] = useState(null);
   const [walletForm, setWalletForm] = useState({ mode: 'credit', amount: '', reason: '' });
 
-  const load = async () => {
-    setLoading(true);
-    setError('');
+  const load = async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const qs = new URLSearchParams();
       if (search.trim()) qs.set('search', search.trim());
@@ -27,17 +30,19 @@ export default function AdminUsersPage() {
       const res = await apiRequest(`/admin/users?${qs.toString()}`);
       setUsers(res.data || []);
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    const t = setTimeout(load, 200);
+    const t = setTimeout(() => load(), 200);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search, statusFilter]);
+
+  useLiveSync(() => load({ silent: true }), { intervalMs: 5000, enabled: !walletTarget && !detail });
 
   const openDetails = async (u) => {
     try {

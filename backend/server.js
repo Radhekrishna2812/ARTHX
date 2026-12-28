@@ -28,6 +28,7 @@ const app = express();
 
 // Respect Cloudflare Tunnel / reverse proxy headers for accurate client IPs
 app.set('trust proxy', 1);
+app.set('etag', false);
 
 const isVercel = Boolean(process.env.VERCEL);
 
@@ -66,7 +67,10 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-app.use('/api', async (req, _res, next) => {
+app.use('/api', async (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
   if (req.path === '/health') return next();
   try {
     await ensureDB();

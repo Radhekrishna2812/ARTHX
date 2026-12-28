@@ -28,6 +28,7 @@ import {
   formatPercent,
   formatRelativeTime,
 } from '../../utils/formatters.js';
+import { useLiveSync } from '../../utils/liveSync.js';
 
 const FEATURES = [
   {
@@ -59,23 +60,30 @@ export default function HomePage() {
   const [chartRange, setChartRange] = useState('3M');
   const [chartData, setChartData] = useState([]);
 
-  const fetchOverview = async () => {
-    setLoading(true);
-    setError('');
+  const fetchOverview = async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const res = await apiRequest('/market/overview');
       setOverview(res.data);
-      setChartData(res.data.benchmarkHistory || []);
+      if (!silent || chartRange === '3M') {
+        setChartData(res.data.benchmarkHistory || []);
+      }
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
     fetchOverview();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useLiveSync(() => fetchOverview({ silent: true }), { intervalMs: 5000 });
 
   const handleRangeChange = async (range) => {
     setChartRange(range);

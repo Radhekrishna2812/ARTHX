@@ -8,6 +8,7 @@ import MarketAreaChart from '../../components/charts/MarketAreaChart.jsx';
 import MiniSparkline from '../../components/charts/MiniSparkline.jsx';
 import { LoadingSpinner, ErrorBanner } from '../../components/common/StateFeedback.jsx';
 import { formatCurrency, formatSignedCurrency, formatNumber, formatPercent } from '../../utils/formatters.js';
+import { useLiveSync } from '../../utils/liveSync.js';
 
 export default function UserDashboard() {
   const [overview, setOverview] = useState(null);
@@ -16,9 +17,11 @@ export default function UserDashboard() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  const load = async () => {
-    setLoading(true);
-    setError('');
+  const load = async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const [ov, wl, tr] = await Promise.all([
         apiRequest('/market/overview'),
@@ -29,15 +32,17 @@ export default function UserDashboard() {
       setWatchlistCount(wl?.data?.stockIds?.length || 0);
       setTradingSnapshot(tr?.data || null);
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
     load();
   }, []);
+
+  useLiveSync(() => load({ silent: true }), { intervalMs: 5000 });
 
   if (loading) return <LoadingSpinner />;
   if (error) return <ErrorBanner message={error} onRetry={load} />;

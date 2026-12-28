@@ -6,6 +6,7 @@ import DataSourceBadge from '../../components/common/DataSourceBadge.jsx';
 import MiniSparkline from '../../components/charts/MiniSparkline.jsx';
 import { LoadingSpinner, ErrorBanner, EmptyState } from '../../components/common/StateFeedback.jsx';
 import { formatCompact, formatCurrency, formatPercent, formatRelativeTime } from '../../utils/formatters.js';
+import { useLiveSync } from '../../utils/liveSync.js';
 
 export default function StockListingsPage({ baseDetailPath = '/stocks', heading = 'Stock Listings', subheading = 'Browse, search, filter, and inspect listed equities across supported exchanges.' }) {
   const [searchParams] = useSearchParams();
@@ -20,9 +21,11 @@ export default function StockListingsPage({ baseDetailPath = '/stocks', heading 
   const [sort, setSort] = useState('marketCap_desc');
   const [mover, setMover] = useState(searchParams.get('mover') || 'all');
 
-  const fetchStocks = async () => {
-    setLoading(true);
-    setError('');
+  const fetchStocks = async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const qs = new URLSearchParams();
       if (search.trim()) qs.set('search', search.trim());
@@ -36,17 +39,19 @@ export default function StockListingsPage({ baseDetailPath = '/stocks', heading 
       setStocks(res.data || []);
       if (res.filters) setFilters(res.filters);
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    const timer = setTimeout(fetchStocks, 220);
+    const timer = setTimeout(() => fetchStocks(), 220);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search, exchange, sector, sort, mover]);
+
+  useLiveSync(() => fetchStocks({ silent: true }), { intervalMs: 5000 });
 
   return (
     <div className={baseDetailPath === '/stocks' ? 'max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 space-y-6' : 'space-y-6'}>

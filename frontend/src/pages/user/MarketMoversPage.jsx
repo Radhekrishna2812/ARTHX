@@ -6,6 +6,7 @@ import DataSourceBadge from '../../components/common/DataSourceBadge.jsx';
 import MiniSparkline from '../../components/charts/MiniSparkline.jsx';
 import { LoadingSpinner, ErrorBanner, EmptyState } from '../../components/common/StateFeedback.jsx';
 import { formatCompact, formatCurrency, formatPercent } from '../../utils/formatters.js';
+import { useLiveSync } from '../../utils/liveSync.js';
 
 export default function MarketMoversPage({ mode = 'gainers' }) {
   const isGainers = mode === 'gainers';
@@ -13,16 +14,18 @@ export default function MarketMoversPage({ mode = 'gainers' }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  const load = async () => {
-    setLoading(true);
-    setError('');
+  const load = async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const res = await apiRequest(`/stocks/${isGainers ? 'gainers' : 'losers'}?limit=30`);
       setStocks(res.data || []);
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -30,6 +33,8 @@ export default function MarketMoversPage({ mode = 'gainers' }) {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
+
+  useLiveSync(() => load({ silent: true }), { intervalMs: 5000 });
 
   if (loading) return <LoadingSpinner />;
   if (error) return <ErrorBanner message={error} onRetry={load} />;

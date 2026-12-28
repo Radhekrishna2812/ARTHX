@@ -8,6 +8,7 @@ import MiniSparkline from '../../components/charts/MiniSparkline.jsx';
 import ConfirmDialog from '../../components/common/ConfirmDialog.jsx';
 import { LoadingSpinner, ErrorBanner, EmptyState } from '../../components/common/StateFeedback.jsx';
 import { formatCurrency, formatPercent } from '../../utils/formatters.js';
+import { useLiveSync } from '../../utils/liveSync.js';
 
 export default function WatchlistPage() {
   const toast = useToast();
@@ -18,9 +19,11 @@ export default function WatchlistPage() {
   const [error, setError] = useState('');
   const [removeTarget, setRemoveTarget] = useState(null);
 
-  const load = async () => {
-    setLoading(true);
-    setError('');
+  const load = async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const [wl, st] = await Promise.all([
         apiRequest('/watchlists'),
@@ -29,15 +32,17 @@ export default function WatchlistPage() {
       setWatchlist(wl.data || { name: 'My Watchlist', stockIds: [] });
       setAllStocks(st.data || []);
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
     load();
   }, []);
+
+  useLiveSync(() => load({ silent: true }), { intervalMs: 5000, enabled: !removeTarget });
 
   const savedIds = new Set((watchlist.stockIds || []).map((s) => s._id));
   const availableToAdd = allStocks.filter((s) => !savedIds.has(s._id));

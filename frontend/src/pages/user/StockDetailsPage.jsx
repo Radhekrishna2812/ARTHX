@@ -23,6 +23,7 @@ import {
   formatDateTime,
   formatPercent,
 } from '../../utils/formatters.js';
+import { useLiveSync } from '../../utils/liveSync.js';
 
 export default function StockDetailsPage({ backPath = '/stocks' }) {
   const { symbol } = useParams();
@@ -38,9 +39,11 @@ export default function StockDetailsPage({ backPath = '/stocks' }) {
   const [inWatchlist, setInWatchlist] = useState(false);
   const [wlLoading, setWlLoading] = useState(false);
 
-  const loadDetails = async (selectedRange = range) => {
-    setLoading(true);
-    setError('');
+  const loadDetails = async (selectedRange = range, { silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const res = await apiRequest(`/stocks/${encodeURIComponent(symbol)}?range=${selectedRange}`);
       setStock(res.data.stock);
@@ -53,9 +56,9 @@ export default function StockDetailsPage({ backPath = '/stocks' }) {
         setInWatchlist(ids.includes(res.data.stock._id));
       }
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -63,6 +66,8 @@ export default function StockDetailsPage({ backPath = '/stocks' }) {
     loadDetails('3M');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [symbol, isUser]);
+
+  useLiveSync(() => loadDetails(range, { silent: true }), { intervalMs: 5000 });
 
   const handleRangeChange = async (r) => {
     setRange(r);

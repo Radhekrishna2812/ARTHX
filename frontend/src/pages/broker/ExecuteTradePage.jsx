@@ -6,6 +6,7 @@ import { useToast } from '../../context/ToastContext.jsx';
 import Modal from '../../components/common/Modal.jsx';
 import { LoadingSpinner, ErrorBanner, EmptyState } from '../../components/common/StateFeedback.jsx';
 import { formatCurrency, formatSignedCurrency, formatPercent, formatDateTime } from '../../utils/formatters.js';
+import { notifyStockDataChanged, useLiveSync } from '../../utils/liveSync.js';
 
 export default function ExecuteTradePage({ initialType }) {
   const toast = useToast();
@@ -40,9 +41,11 @@ export default function ExecuteTradePage({ initialType }) {
     setStockId('');
   }, [resolvedType]);
 
-  const loadBase = async () => {
-    setLoading(true);
-    setError('');
+  const loadBase = async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const [uRes, sRes, hRes] = await Promise.all([
         apiRequest('/trading/assigned-users'),
@@ -54,14 +57,14 @@ export default function ExecuteTradePage({ initialType }) {
       setStocks(sRes.data || []);
       setBrokerHistory(hRes.data || []);
       setSelectedUserId((prev) => {
-        if (paramUserId && loadedUsers.some((u) => u.id === paramUserId)) return paramUserId;
+        if (!silent && paramUserId && loadedUsers.some((u) => u.id === paramUserId)) return paramUserId;
         if (prev && loadedUsers.some((u) => u.id === prev)) return prev;
         return loadedUsers[0]?.id || '';
       });
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
@@ -69,7 +72,7 @@ export default function ExecuteTradePage({ initialType }) {
     loadBase();
   }, []);
 
-  const loadUserDetail = async (uid) => {
+  const loadUserDetail = async (uid, { silent = false } = {}) => {
     if (!uid) {
       setUserDetail(null);
       return;
@@ -78,7 +81,7 @@ export default function ExecuteTradePage({ initialType }) {
       const res = await apiRequest(`/trading/assigned-users/${uid}`);
       setUserDetail(res.data);
     } catch (err) {
-      toast.error(err.message);
+      if (!silent) toast.error(err.message);
     }
   };
 
@@ -87,6 +90,11 @@ export default function ExecuteTradePage({ initialType }) {
     setStockId('');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedUserId]);
+
+  useLiveSync(
+    () => Promise.all([loadBase({ silent: true }), selectedUserId ? loadUserDetail(selectedUserId, { silent: true }) : Promise.resolve()]),
+    { intervalMs: 5000, enabled: !executing }
+  );
 
   const filteredUsers = users.filter(
     (u) =>
@@ -134,11 +142,12 @@ export default function ExecuteTradePage({ initialType }) {
           idempotencyKey,
         }),
       });
+      notifyStockDataChanged({ trade: true, userId: selectedUserId, stockId });
       toast.success(res.message);
       setConfirmOpen(false);
       setQuantity(1);
       setNote('');
-      await Promise.all([loadUserDetail(selectedUserId), loadBase()]);
+      await Promise.all([loadUserDetail(selectedUserId, { silent: true }), loadBase({ silent: true })]);
     } catch (err) {
       toast.error(err.message);
     } finally {

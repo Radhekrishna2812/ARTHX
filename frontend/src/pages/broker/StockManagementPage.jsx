@@ -7,6 +7,7 @@ import ConfirmDialog from '../../components/common/ConfirmDialog.jsx';
 import DataSourceBadge from '../../components/common/DataSourceBadge.jsx';
 import { LoadingSpinner, ErrorBanner, EmptyState } from '../../components/common/StateFeedback.jsx';
 import { formatCompact, formatCurrency, formatSignedCurrency, formatPercent } from '../../utils/formatters.js';
+import { notifyStockDataChanged, useLiveSync } from '../../utils/liveSync.js';
 
 const EMPTY_FORM = {
   companyId: '',
@@ -44,9 +45,11 @@ export default function StockManagementPage() {
   const [inlinePrice, setInlinePrice] = useState('');
   const [inlineSaving, setInlineSaving] = useState(false);
 
-  const load = async () => {
-    setLoading(true);
-    setError('');
+  const load = async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const qs = new URLSearchParams({ limit: '150' });
       if (search.trim()) qs.set('search', search.trim());
@@ -58,17 +61,22 @@ export default function StockManagementPage() {
       setStocks(st.data || []);
       setCompanies(co.data || []);
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    const t = setTimeout(load, 200);
+    const t = setTimeout(() => load(), 200);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search, exchange]);
+
+  useLiveSync(() => load({ silent: true }), {
+    intervalMs: 5000,
+    enabled: !modalOpen && !inlineEditId && !deleteTarget,
+  });
 
   const openCreate = () => {
     setEditing(null);
@@ -131,16 +139,18 @@ export default function StockManagementPage() {
         if (res.data) {
           setStocks((prev) => prev.map((s) => (s._id === editing._id ? { ...s, ...res.data } : s)));
         }
+        notifyStockDataChanged({ stockId: editing._id, symbol: res.data?.symbol || form.symbol, price: payload.currentPrice });
         toast.success(res.message);
       } else {
         const res = await apiRequest('/stocks', {
           method: 'POST',
           body: JSON.stringify(payload),
         });
+        notifyStockDataChanged({ stockId: res.data?._id, symbol: res.data?.symbol || form.symbol });
         toast.success(res.message);
       }
       setModalOpen(false);
-      load();
+      load({ silent: true });
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -173,6 +183,7 @@ export default function StockManagementPage() {
       if (res.data) {
         setStocks((prev) => prev.map((s) => (s._id === stock._id ? { ...s, ...res.data } : s)));
       }
+      notifyStockDataChanged({ stockId: stock._id, symbol: stock.symbol, price: Number(nextPrice.toFixed(2)) });
       toast.success(res.message);
       cancelInlinePriceEdit();
     } catch (err) {
@@ -192,8 +203,9 @@ export default function StockManagementPage() {
     if (!deleteTarget) return;
     try {
       const res = await apiRequest(`/stocks/${deleteTarget._id}`, { method: 'DELETE' });
+      notifyStockDataChanged({ stockId: deleteTarget._id, symbol: deleteTarget.symbol, deleted: true });
       toast.success(res.message);
-      load();
+      load({ silent: true });
     } catch (err) {
       toast.error(err.message);
     } finally {

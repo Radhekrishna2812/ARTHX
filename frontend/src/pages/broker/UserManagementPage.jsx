@@ -5,6 +5,7 @@ import { useToast } from '../../context/ToastContext.jsx';
 import ConfirmDialog from '../../components/common/ConfirmDialog.jsx';
 import { LoadingSpinner, ErrorBanner } from '../../components/common/StateFeedback.jsx';
 import { formatCurrency, formatSignedCurrency, formatPercent, formatDateTime } from '../../utils/formatters.js';
+import { useLiveSync } from '../../utils/liveSync.js';
 
 export default function UserManagementPage() {
   const toast = useToast();
@@ -16,9 +17,11 @@ export default function UserManagementPage() {
   const [error, setError] = useState('');
   const [deleteTarget, setDeleteTarget] = useState(null);
 
-  const load = async () => {
-    setLoading(true);
-    setError('');
+  const load = async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const qs = new URLSearchParams();
       qs.set('limit', '500');
@@ -28,17 +31,19 @@ export default function UserManagementPage() {
       setUsers(res.data || []);
       if (res.stats) setStats(res.stats);
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    const t = setTimeout(load, 200);
+    const t = setTimeout(() => load(), 200);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search, statusFilter]);
+
+  useLiveSync(() => load({ silent: true }), { intervalMs: 5000, enabled: !deleteTarget });
 
   const toggleStatus = async (user) => {
     try {

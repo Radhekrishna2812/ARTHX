@@ -2,47 +2,54 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { apiRequest } from '../../services/api.js';
 import { formatNumber, formatPercent } from '../../utils/formatters.js';
+import { useLiveSync } from '../../utils/liveSync.js';
 
 export default function TickerTape() {
   const [items, setItems] = useState([]);
   const [marketStatus, setMarketStatus] = useState('open');
+  const [activeMode, setActiveMode] = useState('simulated');
+
+  const loadTicker = async () => {
+    try {
+      const res = await apiRequest('/market/overview');
+      if (!res?.data) return;
+      setMarketStatus(res.data.marketStatus || 'open');
+      setActiveMode(res.data.activeDataMode || 'simulated');
+      const idxItems = (res.data.indices || []).map((i) => ({
+        label: i.name,
+        symbol: i.symbol,
+        numericValue: Number(i.value || 0),
+        changePercent: Number(i.changePercent || 0),
+        href: '/market-overview',
+        source: i.dataSource,
+      }));
+      const stockItems = (res.data.featuredStocks || []).slice(0, 6).map((s) => ({
+        label: s.symbol,
+        symbol: s.symbol,
+        numericValue: Number(s.currentPrice || 0),
+        changePercent: Number(s.changePercent || 0),
+        href: `/stocks/${s.symbol}`,
+        source: s.dataSource,
+      }));
+      setItems([...idxItems, ...stockItems]);
+    } catch {
+      // ignore transient errors
+    }
+  };
 
   useEffect(() => {
-    let active = true;
-    apiRequest('/market/overview')
-      .then((res) => {
-        if (!active || !res?.data) return;
-        setMarketStatus(res.data.marketStatus || 'open');
-        const idxItems = (res.data.indices || []).map((i) => ({
-          label: i.name,
-          symbol: i.symbol,
-          numericValue: Number(i.value || 0),
-          changePercent: Number(i.changePercent || 0),
-          href: '/market-overview',
-          source: i.dataSource,
-        }));
-        const stockItems = (res.data.featuredStocks || []).slice(0, 6).map((s) => ({
-          label: s.symbol,
-          symbol: s.symbol,
-          numericValue: Number(s.currentPrice || 0),
-          changePercent: Number(s.changePercent || 0),
-          href: `/stocks/${s.symbol}`,
-          source: s.dataSource,
-        }));
-        setItems([...idxItems, ...stockItems]);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
+    loadTicker();
   }, []);
 
-  // Gentle simulated ticks while session is open and source is simulated
+  useLiveSync(loadTicker, { intervalMs: 5000 });
+
+  // Gentle simulated ticks only when platform mode is simulated and for simulated items
   useEffect(() => {
-    if (!items.length || marketStatus !== 'open' || items[0]?.source !== 'simulated') return;
+    if (!items.length || marketStatus !== 'open' || activeMode !== 'simulated') return;
     const timer = setInterval(() => {
       setItems((prev) =>
         prev.map((item) => {
+          if (item.source !== 'simulated') return item;
           const delta = (Math.random() - 0.49) * 0.0025;
           const nextVal = Math.max(1, item.numericValue * (1 + delta));
           const nextPct = item.changePercent + delta * 100;
@@ -55,7 +62,7 @@ export default function TickerTape() {
       );
     }, 2800);
     return () => clearInterval(timer);
-  }, [items.length, marketStatus]);
+  }, [items.length, marketStatus, activeMode]);
 
   if (!items.length) return null;
   const loop = [...items, ...items];

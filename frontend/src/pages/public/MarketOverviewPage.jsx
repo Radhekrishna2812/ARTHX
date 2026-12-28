@@ -9,6 +9,7 @@ import SectorBarChart from '../../components/charts/SectorBarChart.jsx';
 import MiniSparkline from '../../components/charts/MiniSparkline.jsx';
 import { LoadingSpinner, ErrorBanner } from '../../components/common/StateFeedback.jsx';
 import { formatCompact, formatCurrency, formatDateTime, formatNumber, formatPercent } from '../../utils/formatters.js';
+import { useLiveSync } from '../../utils/liveSync.js';
 
 export default function MarketOverviewPage() {
   const [data, setData] = useState(null);
@@ -18,24 +19,30 @@ export default function MarketOverviewPage() {
   const [history, setHistory] = useState([]);
   const [range, setRange] = useState('3M');
 
-  const loadOverview = async () => {
-    setLoading(true);
-    setError('');
+  const loadOverview = async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const res = await apiRequest('/market/overview');
       setData(res.data);
-      setHistory(res.data.benchmarkHistory || []);
-      if (res.data.primaryIndex?.symbol) setSelectedSymbol(res.data.primaryIndex.symbol);
+      if (!silent) {
+        setHistory(res.data.benchmarkHistory || []);
+        if (res.data.primaryIndex?.symbol) setSelectedSymbol(res.data.primaryIndex.symbol);
+      }
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
     loadOverview();
   }, []);
+
+  useLiveSync(() => loadOverview({ silent: true }), { intervalMs: 5000 });
 
   const loadHistory = async (symbol, r) => {
     setSelectedSymbol(symbol);

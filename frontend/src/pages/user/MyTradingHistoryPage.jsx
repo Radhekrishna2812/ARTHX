@@ -19,6 +19,7 @@ import {
   formatDateTime,
   formatPercent,
 } from '../../utils/formatters.js';
+import { useLiveSync } from '../../utils/liveSync.js';
 
 function pnlTextClass(val) {
   const n = Number(val || 0);
@@ -42,9 +43,11 @@ export default function MyTradingHistoryPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  const load = async () => {
-    setLoading(true);
-    setError('');
+  const load = async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const [wRes, hRes] = await Promise.all([
         apiRequest('/trading/my-wallet'),
@@ -53,15 +56,17 @@ export default function MyTradingHistoryPage() {
       setSnapshot(wRes.data);
       setHistory(hRes.data || []);
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
     load();
   }, []);
+
+  useLiveSync(() => load({ silent: true }), { intervalMs: 5000 });
 
   if (loading) return <LoadingSpinner label="Loading wallet, portfolio, and profit & loss..." />;
   if (error) return <ErrorBanner message={error} onRetry={load} />;

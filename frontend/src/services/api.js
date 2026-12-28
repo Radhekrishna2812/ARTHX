@@ -69,6 +69,7 @@ export async function apiRequest(path, options = {}) {
   let response;
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
+      cache: 'no-store',
       ...fetchOptions,
       headers,
     });

@@ -5,28 +5,33 @@ import { apiRequest } from '../../services/api.js';
 import StatCard from '../../components/common/StatCard.jsx';
 import { LoadingSpinner, ErrorBanner } from '../../components/common/StateFeedback.jsx';
 import { formatCompact, formatCurrency, formatDateTime } from '../../utils/formatters.js';
+import { useLiveSync } from '../../utils/liveSync.js';
 
 export default function AdminDashboard() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  const load = async () => {
-    setLoading(true);
-    setError('');
+  const load = async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const res = await apiRequest('/admin/dashboard');
       setData(res.data);
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
     load();
   }, []);
+
+  useLiveSync(() => load({ silent: true }), { intervalMs: 5000 });
 
   if (loading) return <LoadingSpinner label="Loading Admin dashboard..." />;
   if (error) return <ErrorBanner message={error} onRetry={load} />;

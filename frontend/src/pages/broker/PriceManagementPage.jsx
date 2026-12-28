@@ -6,6 +6,7 @@ import DataSourceBadge from '../../components/common/DataSourceBadge.jsx';
 import ConfirmDialog from '../../components/common/ConfirmDialog.jsx';
 import { LoadingSpinner, ErrorBanner } from '../../components/common/StateFeedback.jsx';
 import { formatCompact, formatCurrency, formatDateTime, formatPercent } from '../../utils/formatters.js';
+import { notifyStockDataChanged, useLiveSync } from '../../utils/liveSync.js';
 
 export default function PriceManagementPage() {
   const toast = useToast();
@@ -28,9 +29,11 @@ export default function PriceManagementPage() {
     notes: '',
   });
 
-  const load = async () => {
-    setLoading(true);
-    setError('');
+  const load = async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const [st, pr] = await Promise.all([
         apiRequest('/stocks?limit=150'),
@@ -39,15 +42,17 @@ export default function PriceManagementPage() {
       setStocks(st.data || []);
       setPrices(pr.data || []);
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
     load();
   }, []);
+
+  useLiveSync(() => load({ silent: true }), { intervalMs: 5000, enabled: !saving && !deleteTarget });
 
   const handleStockPick = (stockId) => {
     const s = stocks.find((x) => x._id === stockId);
@@ -75,9 +80,10 @@ export default function PriceManagementPage() {
           low: form.low === '' ? Number(form.price) : Number(form.low),
         }),
       });
+      notifyStockDataChanged({ stockId: form.stockId, price: Number(form.price) });
       toast.success(res.message);
       setForm({ stockId: '', price: '', previousClose: '', volume: '', open: '', high: '', low: '', dataSource: 'manual', notes: '' });
-      load();
+      load({ silent: true });
     } catch (err) {
       toast.error(err.message);
     } finally {
@@ -89,8 +95,9 @@ export default function PriceManagementPage() {
     if (!deleteTarget) return;
     try {
       const res = await apiRequest(`/prices/${deleteTarget._id}`, { method: 'DELETE' });
+      notifyStockDataChanged({ stockId: deleteTarget.stockId?._id || deleteTarget.stockId, deleted: true });
       toast.success(res.message);
-      load();
+      load({ silent: true });
     } catch (err) {
       toast.error(err.message);
     } finally {
