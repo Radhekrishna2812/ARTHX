@@ -12,7 +12,7 @@ router.get('/my-wallet', authorizeRole('user'), tradingController.getMyWallet);
 router.get('/my-portfolio', authorizeRole('user'), tradingController.getMyPortfolio);
 router.get('/my-history', authorizeRole('user'), tradingController.getMyHistory);
 
-// Broker-only trade execution & assigned users
+// Broker-only trade execution & user directory
 router.get('/assigned-users', authorizeRole('broker'), tradingController.getAssignedUsers);
 router.get('/assigned-users/:userId', authorizeRole('broker'), tradingController.getAssignedUserDetails);
 router.get('/broker-history', authorizeRole('broker'), tradingController.getBrokerHistory);

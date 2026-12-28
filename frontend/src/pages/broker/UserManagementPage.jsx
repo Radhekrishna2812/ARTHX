@@ -21,6 +21,7 @@ export default function UserManagementPage() {
     setError('');
     try {
       const qs = new URLSearchParams();
+      qs.set('limit', '500');
       if (search.trim()) qs.set('search', search.trim());
       if (statusFilter !== 'all') qs.set('status', statusFilter);
       const res = await apiRequest(`/users?${qs.toString()}`);

@@ -6,7 +6,7 @@ import { getPagination, sanitizeString } from '../utils/sanitize.js';
 import { computeUsersPnlSummaryMap } from '../utils/pnlCalculator.js';
 
 export const listUsers = asyncHandler(async (req, res) => {
-  const { page, limit, skip } = getPagination(req.query, 20, 100);
+  const { page, limit, skip } = getPagination(req.query, 100, 500);
   const where = [];
   const params = [];
 

@@ -146,7 +146,7 @@ export default function ExecuteTradePage({ initialType }) {
     }
   };
 
-  if (loading) return <LoadingSpinner label="Loading assigned users and stocks..." />;
+  if (loading) return <LoadingSpinner label="Loading users and stocks..." />;
   if (error) return <ErrorBanner message={error} onRetry={loadBase} />;
 
   return (
@@ -157,26 +157,26 @@ export default function ExecuteTradePage({ initialType }) {
           {initialType === 'BUY' ? 'Buy Shares' : initialType === 'SELL' ? 'Sell Shares' : 'Execute Trade'}
         </h1>
         <p className="text-sm text-[var(--text-muted)] mt-1">
-          Buy or sell virtual stocks strictly on behalf of users assigned to you. Execution prices are fetched authoritatively from the server.
+          Buy or sell virtual stocks on behalf of active users. Execution prices are fetched authoritatively from the server.
         </p>
       </div>
 
       <div className="grid lg:grid-cols-12 gap-6">
-        {/* Assigned Users Picker */}
+        {/* Users Picker */}
         <div className="lg:col-span-4 arthx-card p-5 space-y-4">
-          <h2 className="font-display font-bold text-base">Assigned Users ({users.length})</h2>
+          <h2 className="font-display font-bold text-base">Users ({users.length})</h2>
           <div className="relative">
             <Search className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search assigned users..."
+              placeholder="Search users..."
               className="arthx-input pl-10"
             />
           </div>
           <div className="space-y-2 max-h-[380px] overflow-y-auto">
             {filteredUsers.length === 0 ? (
-              <p className="text-xs text-[var(--text-muted)] text-center py-6">No assigned users found.</p>
+              <p className="text-xs text-[var(--text-muted)] text-center py-6">No users found.</p>
             ) : (
               filteredUsers.map((u) => {
                 const active = selectedUserId === u.id;
@@ -209,7 +209,7 @@ export default function ExecuteTradePage({ initialType }) {
           {!selectedUserId || !userDetail ? (
             <EmptyState
               icon={ArrowLeftRight}
-              title="Select an assigned user"
+              title="Select a user"
               description="Choose a user from the left panel to inspect their virtual wallet balance, portfolio, and execute a BUY or SELL order."
             />
           ) : (
@@ -315,14 +315,14 @@ export default function ExecuteTradePage({ initialType }) {
                   </div>
                   <div className="sm:col-span-2">
                     <label className="arthx-label">
-                      Select User ({users.length} Assigned)
+                      Select User ({users.length} Available)
                     </label>
                     <select
                       value={selectedUserId}
                       onChange={(e) => setSelectedUserId(e.target.value)}
                       className="arthx-input"
                     >
-                      <option value="">Choose assigned user...</option>
+                      <option value="">Choose user...</option>
                       {users.map((u) => (
                         <option key={u.id} value={u.id}>
                           {u.name} — {u.email} ({formatCurrency(u.walletBalance, 'INR')})

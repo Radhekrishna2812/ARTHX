@@ -235,25 +235,27 @@ export const getMyHistory = asyncHandler(async (req, res) => {
   res.json({ success: true, data: history, stockPnl, summary });
 });
 
-// BROKER endpoints (strictly scoped to assigned users)
+// BROKER endpoints (all active users available for broker-controlled trading)
 export const getAssignedUsers = asyncHandler(async (req, res) => {
-  const params = [req.user.id];
+  const params = [];
   let searchSql = '';
   if (req.query.search) {
     params.push(`%${sanitizeString(req.query.search, 100)}%`);
-    searchSql = `AND (u.name ILIKE $2 OR u.email ILIKE $2)`;
+    searchSql = `AND (u.name ILIKE $1 OR u.email ILIKE $1)`;
   }
 
   const r = await query(
     `SELECT u.id, u.name, u.email, u.status, u.country, u.phone,
             COALESCE(w.balance, 1000000.00)::double precision AS wallet_balance,
             (SELECT COUNT(*)::int FROM portfolios p WHERE p.user_id = u.id AND p.quantity > 0) AS holdings_count,
-            (SELECT COUNT(*)::int FROM transactions t WHERE t.user_id = u.id AND t.broker_id = $1) AS trade_count,
-            ba.assigned_at
-     FROM broker_assignments ba
-     JOIN users u ON u.id = ba.user_id
+            (SELECT COUNT(*)::int FROM transactions t WHERE t.user_id = u.id) AS trade_count,
+            ba.assigned_at,
+            b.name AS assigned_broker_name
+     FROM users u
      LEFT JOIN wallets w ON w.user_id = u.id
-     WHERE ba.broker_id = $1 ${searchSql}
+     LEFT JOIN broker_assignments ba ON ba.user_id = u.id
+     LEFT JOIN brokers b ON b.id = ba.broker_id
+     WHERE u.status = 'active' ${searchSql}
      ORDER BY u.name ASC`,
     params
   );
@@ -271,7 +273,8 @@ export const getAssignedUsers = asyncHandler(async (req, res) => {
       walletBalance: Number(u.wallet_balance || 0),
       holdingsCount: u.holdings_count || 0,
       tradeCount: u.trade_count || 0,
-      assignedAt: u.assigned_at,
+      assignedAt: u.assigned_at || null,
+      assignedBrokerName: u.assigned_broker_name || null,
     })),
   });
 });
@@ -279,14 +282,6 @@ export const getAssignedUsers = asyncHandler(async (req, res) => {
 export const getAssignedUserDetails = asyncHandler(async (req, res) => {
   const userId = req.params.userId;
   if (!isValidUuid(userId)) throw new ApiError(400, 'Invalid user identifier.');
-
-  const assign = await query(
-    'SELECT id FROM broker_assignments WHERE user_id = $1 AND broker_id = $2 LIMIT 1',
-    [userId, req.user.id]
-  );
-  if (!assign.rows[0]) {
-    throw new ApiError(403, 'Forbidden: this user is not assigned to you.');
-  }
 
   const uRes = await query('SELECT id, name, email, status, country, phone FROM users WHERE id = $1 LIMIT 1', [userId]);
   if (!uRes.rows[0]) throw new ApiError(404, 'User not found.');
@@ -347,7 +342,7 @@ export const executeTrade = asyncHandler(async (req, res) => {
   const idempotencyKey = sanitizeString(req.body?.idempotencyKey || '', 100) || null;
   const note = sanitizeString(req.body?.note || '', 300);
 
-  if (!isValidUuid(userId)) throw new ApiError(400, 'Please select a valid assigned user.');
+  if (!isValidUuid(userId)) throw new ApiError(400, 'Please select a valid user.');
   if (!isValidUuid(stockId)) throw new ApiError(400, 'Please select a valid stock.');
   if (type !== 'BUY' && type !== 'SELL') throw new ApiError(400, 'Transaction type must be BUY or SELL.');
   if (!Number.isInteger(quantity) || quantity <= 0 || quantity > 1000000) {
@@ -367,15 +362,6 @@ export const executeTrade = asyncHandler(async (req, res) => {
   const schedCheck = checkSchedule(schedRes.rows[0]);
   if (!schedCheck.allowed) {
     throw new ApiError(403, schedCheck.reason);
-  }
-
-  // Verify broker-user assignment BEFORE touching funds
-  const assignRes = await query(
-    'SELECT id FROM broker_assignments WHERE user_id = $1 AND broker_id = $2 LIMIT 1',
-    [userId, req.user.id]
-  );
-  if (!assignRes.rows[0]) {
-    throw new ApiError(403, 'Forbidden: you can only execute trades for users assigned to you.');
   }
 
   const client = await getPool().connect();
