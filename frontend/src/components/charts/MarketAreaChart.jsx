@@ -86,28 +86,6 @@ function CandlestickShape(props) {
   );
 }
 
-function isIntradayTimestamp(val) {
-  const d = new Date(val);
-  if (Number.isNaN(d.getTime())) return false;
-  return d.getUTCHours() !== 0 || d.getUTCMinutes() !== 0 || d.getUTCSeconds() !== 0;
-}
-
-function formatCandleLabel(val) {
-  const d = new Date(val);
-  if (Number.isNaN(d.getTime())) return '';
-  if (isIntradayTimestamp(val)) {
-    return d.toLocaleString('en-IN', {
-      day: '2-digit',
-      month: 'short',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: true,
-    });
-  }
-  return formatDate(val);
-}
-
 function CustomTooltip({ active, payload, label, currencyPrefix = '' }) {
   if (!active || !payload?.length) return null;
   const point = payload[0]?.payload || {};
@@ -120,7 +98,7 @@ function CustomTooltip({ active, payload, label, currencyPrefix = '' }) {
   return (
     <div className="rounded-xl border border-slate-700/80 bg-[#0D1524]/95 backdrop-blur-md px-3.5 py-2.5 shadow-2xl text-xs">
       <div className="flex items-center justify-between gap-4 mb-2">
-        <p className="font-semibold text-slate-300">{formatCandleLabel(label)}</p>
+        <p className="font-semibold text-slate-300">{formatDate(label)}</p>
         <span
           className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
             isBull ? 'bg-[#16C784]/15 text-[#16C784]' : 'bg-[#EA3943]/15 text-[#EA3943]'
@@ -267,9 +245,6 @@ export default function MarketAreaChart({
   const formatTick = (val) => {
     const d = new Date(val);
     if (Number.isNaN(d.getTime())) return '';
-    if (isIntradayTimestamp(val)) {
-      return d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false });
-    }
     return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' });
   };
 

@@ -772,12 +772,19 @@ export async function processStockFluctuationPlans() {
     if (isFinished) {
       nextPrice = round2(targetPrice);
     } else {
-      const approxSteps = Math.max(1, totalMs / stepMs);
-      const wobble = (Math.random() - 0.5) * Math.abs(delta / approxSteps) * 0.25;
-      const candidate = baseNext + wobble;
-      const minBound = Math.min(startPrice, targetPrice);
-      const maxBound = Math.max(startPrice, targetPrice);
-      nextPrice = round2(Math.max(0.01, Math.min(maxBound, Math.max(minBound, candidate))));
+      // Natural minor up-and-down oscillation while moving toward target price
+      const prevCurr = Number(s.current_price || baseNext);
+      const wave = Math.sin(progress * Math.PI * 6) * Math.max(0.05, Math.abs(delta) * 0.06);
+      const randomBounce = (Math.random() * 2 - 1) * Math.max(startPrice * 0.0022, Math.abs(delta) * 0.08);
+      const candidate = baseNext + wave + randomBounce;
+      // Avoid flat/identical repeat tick when price is moving
+      const adjusted = Math.abs(candidate - prevCurr) < 0.05
+        ? candidate + (Math.random() > 0.5 ? 0.12 : -0.12)
+        : candidate;
+      const padding = Math.max(startPrice * 0.003, Math.abs(delta) * 0.05);
+      const minBound = Math.max(0.01, Math.min(startPrice, targetPrice) - padding);
+      const maxBound = Math.max(startPrice, targetPrice) + padding;
+      nextPrice = round2(Math.min(maxBound, Math.max(minBound, adjusted)));
     }
 
     const prevClose = Number(s.previous_close || startPrice || nextPrice);
@@ -804,18 +811,14 @@ export async function processStockFluctuationPlans() {
       [nextPrice, change, changePercent, dayHigh, dayLow, w52High, w52Low, nextVol, JSON.stringify(spark), nextSource, s.id]
     );
 
-    // Create a brand-new candle for each auto-fluctuation step
-    const candleTime = new Date(Math.floor(now / 1000) * 1000);
-    const candleOpen = Number(s.current_price || startPrice || nextPrice);
-    const candleHigh = round2(Math.max(candleOpen, nextPrice));
-    const candleLow = round2(Math.min(candleOpen, nextPrice));
+    // Update the single daily candle for today instead of creating separate intraday candles
     await query(
       `INSERT INTO market_history (stock_id, symbol, entity_type, open, high, low, close, volume, data_source, date)
        VALUES ($1,$2,'stock',$3,$4,$5,$6,$7,$8,$9)
        ON CONFLICT (entity_type, symbol, date)
-       DO UPDATE SET open=$3, high=GREATEST(market_history.high,$4), low=LEAST(market_history.low,$5),
+       DO UPDATE SET high=GREATEST(market_history.high,$4), low=LEAST(market_history.low,$5),
        close=$6, volume=$7, data_source=$8, updated_at=NOW()`,
-      [s.id, s.symbol, candleOpen, candleHigh, candleLow, nextPrice, nextVol, nextSource, candleTime]
+      [s.id, s.symbol, openPrice, dayHigh, dayLow, nextPrice, nextVol, nextSource, dayStart]
     );
 
     anchorPrices.set(`stock:${s.symbol}`, nextPrice);
