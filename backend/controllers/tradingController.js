@@ -241,11 +241,11 @@ export const getAssignedUsers = asyncHandler(async (req, res) => {
   let searchSql = '';
   if (req.query.search) {
     params.push(`%${sanitizeString(req.query.search, 100)}%`);
-    searchSql = `AND (u.name ILIKE $1 OR u.email ILIKE $1)`;
+    searchSql = `AND u.name ILIKE $1`;
   }
 
   const r = await query(
-    `SELECT u.id, u.name, u.email, u.status, u.country, u.phone,
+    `SELECT u.id, u.name, u.status, u.country, u.phone,
             COALESCE(w.balance, 1000000.00)::double precision AS wallet_balance,
             (SELECT COUNT(*)::int FROM portfolios p WHERE p.user_id = u.id AND p.quantity > 0) AS holdings_count,
             (SELECT COUNT(*)::int FROM transactions t WHERE t.user_id = u.id) AS trade_count,
@@ -266,7 +266,6 @@ export const getAssignedUsers = asyncHandler(async (req, res) => {
       id: u.id,
       _id: u.id,
       name: u.name,
-      email: u.email,
       status: u.status,
       country: u.country,
       phone: u.phone,
@@ -283,7 +282,7 @@ export const getAssignedUserDetails = asyncHandler(async (req, res) => {
   const userId = req.params.userId;
   if (!isValidUuid(userId)) throw new ApiError(400, 'Invalid user identifier.');
 
-  const uRes = await query('SELECT id, name, email, status, country, phone FROM users WHERE id = $1 LIMIT 1', [userId]);
+  const uRes = await query('SELECT id, name, status, country, phone FROM users WHERE id = $1 LIMIT 1', [userId]);
   if (!uRes.rows[0]) throw new ApiError(404, 'User not found.');
 
   const snapshot = await getUserWalletAndPortfolio(userId);

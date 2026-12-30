@@ -22,6 +22,76 @@ let syncInProgress = false;
 let syncTimer = null;
 let tickTimer = null;
 let tickInProgress = false;
+let cachedFluctuationSettings = null;
+let cachedFluctuationAt = 0;
+let activeTickIntervalMs = 0;
+
+export function normalizeFluctuationSettings(raw = {}) {
+  const defaultSec = Math.max(2, Math.min(300, Math.round((env.marketTickIntervalMs || 5000) / 1000)));
+  const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : env.marketLiveFluctuation;
+  const tickIntervalSec = Math.max(
+    2,
+    Math.min(300, Math.round(Number(raw.tickIntervalSec ?? defaultSec) || defaultSec))
+  );
+  const maxStepPercent = Number(
+    Math.max(0.01, Math.min(10, Number(raw.maxStepPercent ?? 0.25) || 0.25)).toFixed(2)
+  );
+  const maxBandPercent = Number(
+    Math.max(
+      Math.max(0.1, maxStepPercent),
+      Math.min(50, Number(raw.maxBandPercent ?? 1.8) || 1.8)
+    ).toFixed(2)
+  );
+  return {
+    enabled,
+    tickIntervalSec,
+    maxStepPercent,
+    maxBandPercent,
+    updatedAt: raw.updatedAt || null,
+    updatedByName: raw.updatedByName || null,
+  };
+}
+
+export async function getFluctuationSettings({ forceRefresh = false } = {}) {
+  if (!forceRefresh && cachedFluctuationSettings && Date.now() - cachedFluctuationAt < 3000) {
+    return cachedFluctuationSettings;
+  }
+  try {
+    const res = await query("SELECT platform_settings FROM market_configs WHERE key = 'default' LIMIT 1");
+    const raw = res.rows[0]?.platform_settings?.fluctuation || {};
+    cachedFluctuationSettings = normalizeFluctuationSettings(raw);
+    cachedFluctuationAt = Date.now();
+  } catch {
+    if (!cachedFluctuationSettings) {
+      cachedFluctuationSettings = normalizeFluctuationSettings({});
+    }
+  }
+  return cachedFluctuationSettings;
+}
+
+export function applyFluctuationSettings(settings) {
+  const normalized = normalizeFluctuationSettings(settings);
+  cachedFluctuationSettings = normalized;
+  cachedFluctuationAt = Date.now();
+  rescheduleTickTimer(normalized);
+  return normalized;
+}
+
+function rescheduleTickTimer(settings) {
+  const nextMs = Math.max(2000, Number(settings.tickIntervalSec || 5) * 1000);
+  if (tickTimer && activeTickIntervalMs === nextMs && settings.enabled) return;
+  if (tickTimer) {
+    clearInterval(tickTimer);
+    tickTimer = null;
+    activeTickIntervalMs = 0;
+  }
+  if (!settings.enabled || process.env.VERCEL) return;
+  activeTickIntervalMs = nextMs;
+  tickTimer = setInterval(() => {
+    runLivePriceTick().catch(() => {});
+  }, nextMs);
+  tickTimer.unref?.();
+}
 
 function toYahooSymbol(symbol, exchange = 'NSE', entityType = 'stock') {
   const sym = String(symbol || '').toUpperCase().trim();
@@ -89,10 +159,12 @@ export function getProviderStatus() {
     configured = Boolean(env.marketDataApiKey);
   }
 
+  const activeFluctuation = cachedFluctuationSettings || normalizeFluctuationSettings({});
+
   let message = 'No external market data provider connected. Displaying database records with explicit source labels (simulated/manual/historical).';
   if (configured && provider === 'yahoo') {
-    message = env.marketLiveFluctuation
-      ? 'Live Yahoo Finance feed connected (keyless NSE/BSE/Index quotes) with real-time market fluctuation active.'
+    message = activeFluctuation.enabled
+      ? `Live Yahoo Finance feed connected (keyless NSE/BSE/Index quotes). Fluctuation: every ${activeFluctuation.tickIntervalSec}s (±${activeFluctuation.maxStepPercent}% step, ±${activeFluctuation.maxBandPercent}% range).`
       : 'Live Yahoo Finance feed connected (keyless NSE/BSE/Index quotes).';
   } else if (configured) {
     message = `External market data provider "${provider}" is connected and active.`;
@@ -105,9 +177,10 @@ export function getProviderStatus() {
     configured,
     connected: configured,
     requiresApiKey,
-    liveFluctuation: env.marketLiveFluctuation,
+    liveFluctuation: activeFluctuation.enabled,
     syncIntervalMs: env.marketDataSyncIntervalMs,
-    tickIntervalMs: env.marketTickIntervalMs,
+    tickIntervalMs: activeFluctuation.tickIntervalSec * 1000,
+    fluctuationSettings: activeFluctuation,
     mode: configured ? 'live' : 'database',
     message,
     lastSyncedAt: lastSyncTimestamp ? new Date(lastSyncTimestamp).toISOString() : null,
@@ -543,12 +616,21 @@ export async function syncMarketFromProvider({ includeHistory = false, skipCache
  * while staying anchored near real exchange prices.
  */
 export async function runLivePriceTick() {
-  if (!env.marketLiveFluctuation || tickInProgress) return { ticked: false };
+  if (tickInProgress) return { ticked: false };
   tickInProgress = true;
   try {
+    const settings = await getFluctuationSettings();
+    if (!settings.enabled) return { ticked: false, reason: 'FLUCTUATION_DISABLED' };
+    rescheduleTickTimer(settings);
+
     const cfgRes = await query("SELECT market_status FROM market_configs WHERE key = 'default' LIMIT 1");
     const marketStatus = cfgRes.rows[0]?.market_status || 'open';
     if (marketStatus !== 'open') return { ticked: false, reason: 'MARKET_CLOSED' };
+
+    const stockMaxStep = settings.maxStepPercent / 100;
+    const stockMaxBandRatio = settings.maxBandPercent / 100;
+    const indexMaxStep = Math.max(0.0001, stockMaxStep * 0.5);
+    const indexMaxBandRatio = Math.max(0.001, stockMaxBandRatio * 0.55);
 
     const [stocksRes, indicesRes] = await Promise.all([
       query(
@@ -577,10 +659,10 @@ export async function runLivePriceTick() {
         if (!anchorPrices.has(key)) anchorPrices.set(key, current);
         const anchor = anchorPrices.get(key) || prevClose;
 
-        // Mean-reverting random walk (±0.02% to ±0.18%, pulled gently back toward anchor)
+        // Admin-controlled mean-reverting random walk
         const drift = (anchor - current) / Math.max(anchor, 1);
-        const stepPct = (Math.random() - 0.5) * 0.0028 + drift * 0.25;
-        const maxBand = anchor * 0.018;
+        const stepPct = (Math.random() * 2 - 1) * stockMaxStep + drift * 0.25;
+        const maxBand = anchor * stockMaxBandRatio;
         const rawNext = current * (1 + stepPct);
         const nextPrice = round2(Math.max(0.5, Math.min(anchor + maxBand, Math.max(anchor - maxBand, rawNext))));
         const change = round2(nextPrice - prevClose);
@@ -621,8 +703,8 @@ export async function runLivePriceTick() {
         const anchor = anchorPrices.get(key) || prevClose;
 
         const drift = (anchor - current) / Math.max(anchor, 1);
-        const stepPct = (Math.random() - 0.5) * 0.0014 + drift * 0.25;
-        const maxBand = anchor * 0.01;
+        const stepPct = (Math.random() * 2 - 1) * indexMaxStep + drift * 0.25;
+        const maxBand = anchor * indexMaxBandRatio;
         const rawNext = current * (1 + stepPct);
         const nextVal = round2(Math.max(1, Math.min(anchor + maxBand, Math.max(anchor - maxBand, rawNext))));
         const change = round2(nextVal - prevClose);
@@ -654,7 +736,7 @@ export async function runLivePriceTick() {
     ]);
 
     if (updated > 0) lastTickTimestamp = Date.now();
-    return { ticked: updated > 0, updated, timestamp: now.toISOString() };
+    return { ticked: updated > 0, updated, settings, timestamp: now.toISOString() };
   } catch (err) {
     console.warn('Live price tick skipped:', err.message);
     return { ticked: false, error: err.message };
@@ -663,7 +745,7 @@ export async function runLivePriceTick() {
   }
 }
 
-export function startMarketLiveFeed() {
+export async function startMarketLiveFeed() {
   stopMarketLiveFeed();
   const status = getProviderStatus();
 
@@ -683,15 +765,11 @@ export function startMarketLiveFeed() {
     syncTimer.unref?.();
   }
 
-  if (env.marketLiveFluctuation) {
-    tickTimer = setInterval(() => {
-      runLivePriceTick().catch(() => {});
-    }, env.marketTickIntervalMs);
-    tickTimer.unref?.();
-  }
+  const settings = await getFluctuationSettings({ forceRefresh: true });
+  rescheduleTickTimer(settings);
 
   console.log(
-    `Market live feed started (provider=${status.provider}, syncEvery=${env.marketDataSyncIntervalMs}ms, liveTick=${env.marketLiveFluctuation}, tickEvery=${env.marketTickIntervalMs}ms)`
+    `Market live feed started (provider=${status.provider}, syncEvery=${env.marketDataSyncIntervalMs}ms, liveTick=${settings.enabled}, tickEvery=${settings.tickIntervalSec}s, maxStep=${settings.maxStepPercent}%, maxBand=${settings.maxBandPercent}%)`
   );
 }
 
@@ -700,6 +778,7 @@ export function stopMarketLiveFeed() {
   if (tickTimer) clearInterval(tickTimer);
   syncTimer = null;
   tickTimer = null;
+  activeTickIntervalMs = 0;
 }
 
 /**
@@ -709,11 +788,12 @@ export function stopMarketLiveFeed() {
 export async function ensureFreshMarketData() {
   if (tickInProgress || syncInProgress) return;
   const status = getProviderStatus();
-  if (!env.marketLiveFluctuation && !status.configured) return;
+  const settings = await getFluctuationSettings();
   const now = Date.now();
+  const tickIntervalMs = Math.max(2000, settings.tickIntervalSec * 1000);
   if (status.configured && now - lastSyncTimestamp > Math.max(env.marketDataSyncIntervalMs, 30000)) {
     await syncMarketFromProvider({ includeHistory: false, skipCache: false }).catch(() => {});
-  } else if (env.marketLiveFluctuation && now - lastTickTimestamp > env.marketTickIntervalMs) {
+  } else if (settings.enabled && now - lastTickTimestamp > tickIntervalMs) {
     await runLivePriceTick().catch(() => {});
   }
 }

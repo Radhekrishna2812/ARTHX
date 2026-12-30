@@ -135,7 +135,6 @@ export default function AdminUsersPage() {
                   <tr key={u.id} className="hover:bg-[var(--surface-elevated)]/40">
                     <td className="px-5 py-3.5">
                       <p className="font-bold">{u.name}</p>
-                      <p className="text-xs text-[var(--text-muted)]">{u.email}</p>
                     </td>
                     <td className="px-4 py-3.5 text-xs">{u.assignedBrokerName || <span className="text-amber-400">Unassigned</span>}</td>
                     <td className="px-4 py-3.5 text-right font-bold text-[#16C784]">{formatCurrency(u.walletBalance, 'INR')}</td>
@@ -173,7 +172,7 @@ export default function AdminUsersPage() {
       )}
 
       {/* User Details Modal */}
-      <Modal isOpen={Boolean(detail)} onClose={() => setDetail(null)} title={detail?.user?.name || 'User Details'} subtitle={detail?.user?.email} size="xl">
+      <Modal isOpen={Boolean(detail)} onClose={() => setDetail(null)} title={detail?.user?.name || 'User Details'} size="xl">
         {detail && (
           <div className="space-y-5 text-sm">
             <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 tabular-nums">

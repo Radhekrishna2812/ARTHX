@@ -82,7 +82,6 @@ export default function UserProfilePage() {
           </div>
           <div>
             <h2 className="font-display text-xl font-bold">{user?.name}</h2>
-            <p className="text-sm text-[var(--text-muted)]">{user?.email}</p>
             <p className="text-xs text-[var(--text-muted)] mt-0.5">Member since {formatDateTime(user?.createdAt)}</p>
           </div>
         </div>
@@ -108,8 +107,8 @@ export default function UserProfilePage() {
             />
           </div>
           <div>
-            <label className="arthx-label">Email (Locked)</label>
-            <input value={user?.email || ''} disabled className="arthx-input opacity-60 cursor-not-allowed" />
+            <label className="arthx-label">Account Role (Locked)</label>
+            <input value="Read-Only User" disabled className="arthx-input opacity-60 cursor-not-allowed" />
           </div>
           <div>
             <label className="arthx-label">Phone</label>

@@ -139,7 +139,7 @@ export default function AdminTransactionsPage() {
       <Modal isOpen={Boolean(activeTx)} onClose={() => setActiveTx(null)} title={`Transaction ${activeTx?.transactionCode || ''}`} size="sm">
         {activeTx && (
           <div className="space-y-2.5 text-sm">
-            <div className="flex justify-between"><span className="text-[var(--text-muted)]">User</span><strong>{activeTx.userName} ({activeTx.userEmail})</strong></div>
+            <div className="flex justify-between"><span className="text-[var(--text-muted)]">User</span><strong>{activeTx.userName}</strong></div>
             <div className="flex justify-between"><span className="text-[var(--text-muted)]">Broker</span><strong>{activeTx.brokerName}</strong></div>
             <div className="flex justify-between"><span className="text-[var(--text-muted)]">Stock</span><strong>{activeTx.stockSymbol} — {activeTx.stockName}</strong></div>
             <div className="flex justify-between"><span className="text-[var(--text-muted)]">Type</span><strong className={activeTx.type === 'BUY' ? 'text-[#16C784]' : 'text-[#EA3943]'}>{activeTx.type}</strong></div>

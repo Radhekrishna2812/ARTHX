@@ -20,6 +20,8 @@ router.post('/assignments', adminController.assignUserToBroker);
 router.get('/transactions', adminController.listAdminTransactions);
 router.get('/schedule', adminController.getTradingSchedule);
 router.put('/schedule', adminController.updateTradingSchedule);
+router.get('/fluctuation', adminController.getFluctuationControl);
+router.put('/fluctuation', adminController.updateFluctuationControl);
 router.get('/audit-logs', adminController.getAdminAuditLogs);
 
 export default router;

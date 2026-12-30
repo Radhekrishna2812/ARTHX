@@ -2,6 +2,11 @@ import bcrypt from 'bcryptjs';
 import { query, getPool } from '../config/db.js';
 import { mapUser, mapBroker, mapTransaction, mapActivityLog, BROKER_PERMISSIONS, MAX_BROKERS } from '../db/mappers.js';
 import { logBrokerActivity } from '../services/activityLogger.js';
+import {
+  getFluctuationSettings,
+  normalizeFluctuationSettings,
+  applyFluctuationSettings,
+} from '../services/marketDataService.js';
 import { asyncHandler, ApiError } from '../middleware/errorHandler.js';
 import { isValidUuid, sanitizeEmail, sanitizeString } from '../utils/sanitize.js';
 import { validateEmail } from '../validators/authValidators.js';
@@ -569,4 +574,77 @@ export const updateTradingSchedule = asyncHandler(async (req, res) => {
 export const getAdminAuditLogs = asyncHandler(async (req, res) => {
   const r = await query('SELECT * FROM activity_logs ORDER BY timestamp DESC LIMIT 200');
   res.json({ success: true, data: r.rows.map(mapActivityLog) });
+});
+
+export const getFluctuationControl = asyncHandler(async (_req, res) => {
+  const settings = await getFluctuationSettings({ forceRefresh: true });
+  res.json({ success: true, data: settings });
+});
+
+export const updateFluctuationControl = asyncHandler(async (req, res) => {
+  const body = req.body || {};
+  const enabled = typeof body.enabled === 'boolean' ? body.enabled : Boolean(body.enabled);
+  const rawInterval = Number(body.tickIntervalSec);
+  const rawStep = Number(body.maxStepPercent);
+  const rawBand = Number(body.maxBandPercent);
+
+  if (!Number.isFinite(rawInterval) || rawInterval < 2 || rawInterval > 300) {
+    throw new ApiError(400, 'Fluctuation interval must be between 2 and 300 seconds.');
+  }
+  if (!Number.isFinite(rawStep) || rawStep < 0.01 || rawStep > 10) {
+    throw new ApiError(400, 'Max change per tick must be between 0.01% and 10%.');
+  }
+  if (!Number.isFinite(rawBand) || rawBand < 0.1 || rawBand > 50) {
+    throw new ApiError(400, 'Max effect range must be between 0.1% and 50%.');
+  }
+  if (rawBand < rawStep) {
+    throw new ApiError(400, 'Max effect range (%) must be greater than or equal to max change per tick (%).');
+  }
+
+  const nextSettings = normalizeFluctuationSettings({
+    enabled,
+    tickIntervalSec: rawInterval,
+    maxStepPercent: rawStep,
+    maxBandPercent: rawBand,
+    updatedAt: new Date().toISOString(),
+    updatedByName: req.user.name || req.user.email || 'Admin',
+  });
+
+  const existing = await query("SELECT platform_settings FROM market_configs WHERE key = 'default' LIMIT 1");
+  const currentPlatform = existing.rows[0]?.platform_settings && typeof existing.rows[0].platform_settings === 'object'
+    ? { ...existing.rows[0].platform_settings }
+    : {};
+  currentPlatform.fluctuation = nextSettings;
+
+  if (existing.rows[0]) {
+    await query(
+      `UPDATE market_configs SET platform_settings = $1::jsonb, updated_at = NOW() WHERE key = 'default'`,
+      [JSON.stringify(currentPlatform)]
+    );
+  } else {
+    await query(
+      `INSERT INTO market_configs (key, market_status, active_data_mode, default_currency, platform_settings)
+       VALUES ('default', 'open', 'live', 'INR', $1::jsonb)`,
+      [JSON.stringify(currentPlatform)]
+    );
+  }
+
+  applyFluctuationSettings(nextSettings);
+
+  await logBrokerActivity({
+    broker: req.user,
+    action: 'UPDATE',
+    entityType: 'price_fluctuation',
+    entityId: 'default',
+    description: `Admin updated price fluctuation: enabled=${nextSettings.enabled}, every ${nextSettings.tickIntervalSec}s, maxStep=±${nextSettings.maxStepPercent}%, maxBand=±${nextSettings.maxBandPercent}%.`,
+    metadata: nextSettings,
+  });
+
+  res.json({
+    success: true,
+    message: nextSettings.enabled
+      ? `Price fluctuation updated: every ${nextSettings.tickIntervalSec}s, ±${nextSettings.maxStepPercent}% per tick, ±${nextSettings.maxBandPercent}% max range.`
+      : 'Live price fluctuation paused.',
+    data: nextSettings,
+  });
 });

@@ -88,6 +88,7 @@ export default function ExecuteTradePage({ initialType }) {
   useEffect(() => {
     loadUserDetail(selectedUserId);
     setStockId('');
+    setQuantity(1);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedUserId]);
 
@@ -96,10 +97,8 @@ export default function ExecuteTradePage({ initialType }) {
     { intervalMs: 5000, enabled: !executing }
   );
 
-  const filteredUsers = users.filter(
-    (u) =>
-      u.name.toLowerCase().includes(search.toLowerCase()) ||
-      u.email.toLowerCase().includes(search.toLowerCase())
+  const filteredUsers = users.filter((u) =>
+    u.name.toLowerCase().includes(search.toLowerCase())
   );
 
   const portfolioOptions = userDetail?.portfolio || [];
@@ -113,6 +112,12 @@ export default function ExecuteTradePage({ initialType }) {
   const estimatedTotal = Number((unitPrice * qtyNum).toFixed(2));
   const walletBalance = Number(userDetail?.wallet?.balance || 0);
   const ownedQty = tradeType === 'SELL' ? Number(activeStock?.quantity || 0) : 0;
+  const maxBuyQty = tradeType === 'BUY' && unitPrice > 0 ? Math.floor(walletBalance / unitPrice) : 0;
+  const maxQty = tradeType === 'SELL' ? ownedQty : maxBuyQty;
+  const handleSetMaxQty = () => {
+    if (!stockId || maxQty <= 0) return;
+    setQuantity(maxQty);
+  };
   const sellAvgBuyPrice = tradeType === 'SELL' ? Number(activeStock?.averageBuyPrice || 0) : 0;
   const sellCostBasis = tradeType === 'SELL' ? Number((sellAvgBuyPrice * qtyNum).toFixed(2)) : 0;
   const estimatedSellPnl = tradeType === 'SELL' ? Number((estimatedTotal - sellCostBasis).toFixed(2)) : 0;
@@ -201,7 +206,6 @@ export default function ExecuteTradePage({ initialType }) {
                     }`}
                   >
                     <p className="font-bold text-sm text-[var(--text)]">{u.name}</p>
-                    <p className="text-xs text-[var(--text-muted)]">{u.email}</p>
                     <div className="flex items-center justify-between text-[11px] mt-2 tabular-nums">
                       <span className="text-[#16C784] font-semibold">{formatCurrency(u.walletBalance, 'INR')}</span>
                       <span className="text-[var(--text-muted)]">{u.holdingsCount} stock(s)</span>
@@ -264,7 +268,7 @@ export default function ExecuteTradePage({ initialType }) {
                 <div className="grid grid-cols-2 gap-2 p-1 rounded-2xl border border-[var(--border)] bg-[var(--surface-elevated)]">
                   <button
                     type="button"
-                    onClick={() => { setTradeType('BUY'); setStockId(''); }}
+                    onClick={() => { setTradeType('BUY'); setStockId(''); setQuantity(1); }}
                     className={`py-2.5 rounded-xl text-sm font-bold transition-all ${
                       tradeType === 'BUY' ? 'bg-[#16C784] text-[#062116]' : 'text-[var(--text-muted)]'
                     }`}
@@ -273,7 +277,7 @@ export default function ExecuteTradePage({ initialType }) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => { setTradeType('SELL'); setStockId(''); }}
+                    onClick={() => { setTradeType('SELL'); setStockId(''); setQuantity(1); }}
                     className={`py-2.5 rounded-xl text-sm font-bold transition-all ${
                       tradeType === 'SELL' ? 'bg-[#EA3943] text-white' : 'text-[var(--text-muted)]'
                     }`}
@@ -285,7 +289,7 @@ export default function ExecuteTradePage({ initialType }) {
                 <div className="grid sm:grid-cols-2 gap-4">
                   <div className="sm:col-span-2">
                     <label className="arthx-label">{tradeType === 'BUY' ? 'Select Available Stock' : 'Select Stock from Portfolio'}</label>
-                    <select value={stockId} onChange={(e) => setStockId(e.target.value)} className="arthx-input">
+                    <select value={stockId} onChange={(e) => { setStockId(e.target.value); setQuantity(1); }} className="arthx-input">
                       <option value="">Choose stock...</option>
                       {tradeType === 'BUY'
                         ? stocks.map((s) => (
@@ -302,17 +306,54 @@ export default function ExecuteTradePage({ initialType }) {
                   </div>
 
                   <div>
-                    <label className="arthx-label">
-                      Quantity {tradeType === 'SELL' && stockId ? `(Max: ${ownedQty})` : ''}
-                    </label>
-                    <input
-                      type="number"
-                      min="1"
-                      max={tradeType === 'SELL' && ownedQty > 0 ? ownedQty : undefined}
-                      value={quantity}
-                      onChange={(e) => setQuantity(e.target.value)}
-                      className="arthx-input tabular-nums"
-                    />
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="arthx-label mb-0">
+                        Quantity {stockId ? `(Max: ${maxQty})` : ''}
+                      </label>
+                      {stockId && (
+                        <span className="text-[11px] font-medium text-[var(--text-muted)] tabular-nums">
+                          {tradeType === 'BUY' ? 'By wallet' : 'Owned'}: {maxQty} sh.
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min="1"
+                        max={stockId && maxQty > 0 ? maxQty : undefined}
+                        value={quantity}
+                        onChange={(e) => setQuantity(e.target.value)}
+                        className="arthx-input tabular-nums flex-1"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleSetMaxQty}
+                        disabled={!stockId || maxQty <= 0}
+                        title={
+                          tradeType === 'BUY'
+                            ? `Set max shares affordable from wallet (${maxBuyQty})`
+                            : `Set max owned shares (${ownedQty})`
+                        }
+                        className={`px-3.5 py-2.5 rounded-xl text-xs font-extrabold uppercase tracking-wider border transition-all disabled:opacity-40 disabled:cursor-not-allowed shrink-0 ${
+                          tradeType === 'BUY'
+                            ? 'border-[#16C784]/50 bg-[#16C784]/12 text-[#16C784] hover:bg-[#16C784] hover:text-[#062116]'
+                            : 'border-[#EA3943]/50 bg-[#EA3943]/12 text-[#EA3943] hover:bg-[#EA3943] hover:text-white'
+                        }`}
+                      >
+                        MAX
+                      </button>
+                    </div>
+                    {stockId && tradeType === 'BUY' && unitPrice > 0 && (
+                      <p className="mt-1 text-[11px] text-[var(--text-muted)] tabular-nums">
+                        Max affordable from {formatCurrency(walletBalance, 'INR')}: <strong>{maxBuyQty}</strong> share(s)
+                        {maxBuyQty > 0 ? ` (${formatCurrency(maxBuyQty * unitPrice, 'INR')})` : ''}
+                      </p>
+                    )}
+                    {stockId && tradeType === 'SELL' && (
+                      <p className="mt-1 text-[11px] text-[var(--text-muted)] tabular-nums">
+                        Available to sell: <strong>{ownedQty}</strong> share(s)
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="arthx-label">Latest Server Price</label>
@@ -321,23 +362,6 @@ export default function ExecuteTradePage({ initialType }) {
                       value={unitPrice > 0 ? formatCurrency(unitPrice, 'INR') : '—'}
                       className="arthx-input opacity-80 font-bold tabular-nums"
                     />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="arthx-label">
-                      Select User ({users.length} Available)
-                    </label>
-                    <select
-                      value={selectedUserId}
-                      onChange={(e) => setSelectedUserId(e.target.value)}
-                      className="arthx-input"
-                    >
-                      <option value="">Choose user...</option>
-                      {users.map((u) => (
-                        <option key={u.id} value={u.id}>
-                          {u.name} — {u.email} ({formatCurrency(u.walletBalance, 'INR')})
-                        </option>
-                      ))}
-                    </select>
                   </div>
                 </div>
 

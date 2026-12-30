@@ -89,7 +89,7 @@ export default function UserManagementPage() {
       <div className="arthx-card p-4 flex flex-col sm:flex-row gap-3">
         <div className="relative flex-1">
           <Search className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2" />
-          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search users by name or email..." className="arthx-input pl-10" />
+          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search users by name..." className="arthx-input pl-10" />
         </div>
         <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="arthx-input sm:w-44">
           <option value="all">All Statuses</option>
@@ -128,7 +128,6 @@ export default function UserManagementPage() {
                   <tr key={u._id} className="hover:bg-[var(--surface-elevated)]/45">
                     <td className="px-5 py-3.5">
                       <p className="font-bold">{u.name}</p>
-                      <p className="text-xs text-[var(--text-muted)]">{u.email}</p>
                     </td>
                     <td className="px-4 py-3.5 text-right text-xs font-bold text-[#16C784] whitespace-nowrap">
                       {formatCurrency(u.walletBalance ?? 1000000, 'INR')}
@@ -178,7 +177,7 @@ export default function UserManagementPage() {
         onClose={() => setDeleteTarget(null)}
         onConfirm={handleDelete}
         title="Delete User Account"
-        message={`Permanently delete user account ${deleteTarget?.email} and their personal watchlist?`}
+        message={`Permanently delete user account ${deleteTarget?.name} and their personal watchlist?`}
       />
     </div>
   );
