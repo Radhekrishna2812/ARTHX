@@ -804,13 +804,18 @@ export async function processStockFluctuationPlans() {
       [nextPrice, change, changePercent, dayHigh, dayLow, w52High, w52Low, nextVol, JSON.stringify(spark), nextSource, s.id]
     );
 
+    // Create a brand-new candle for each auto-fluctuation step
+    const candleTime = new Date(Math.floor(now / 1000) * 1000);
+    const candleOpen = Number(s.current_price || startPrice || nextPrice);
+    const candleHigh = round2(Math.max(candleOpen, nextPrice));
+    const candleLow = round2(Math.min(candleOpen, nextPrice));
     await query(
       `INSERT INTO market_history (stock_id, symbol, entity_type, open, high, low, close, volume, data_source, date)
        VALUES ($1,$2,'stock',$3,$4,$5,$6,$7,$8,$9)
        ON CONFLICT (entity_type, symbol, date)
-       DO UPDATE SET high=GREATEST(market_history.high,$4), low=LEAST(market_history.low,$5),
+       DO UPDATE SET open=$3, high=GREATEST(market_history.high,$4), low=LEAST(market_history.low,$5),
        close=$6, volume=$7, data_source=$8, updated_at=NOW()`,
-      [s.id, s.symbol, openPrice, dayHigh, dayLow, nextPrice, nextVol, nextSource, dayStart]
+      [s.id, s.symbol, candleOpen, candleHigh, candleLow, nextPrice, nextVol, nextSource, candleTime]
     );
 
     anchorPrices.set(`stock:${s.symbol}`, nextPrice);

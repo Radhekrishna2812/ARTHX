@@ -80,14 +80,18 @@ export const addPrice = asyncHandler(async (req, res) => {
     ]
   );
 
-  const dayStart = new Date(Date.UTC(recordDate.getUTCFullYear(), recordDate.getUTCMonth(), recordDate.getUTCDate()));
+  // Create a distinct candle for each recorded price move
+  const candleTime = new Date(Math.floor(recordDate.getTime() / 1000) * 1000);
+  const candleOpen = Number(s.current_price || data.open || data.price);
+  const candleHigh = Math.max(candleOpen, data.price);
+  const candleLow = Math.min(candleOpen, data.price);
   await query(
     `INSERT INTO market_history (stock_id, symbol, entity_type, open, high, low, close, volume, data_source, date)
      VALUES ($1,$2,'stock',$3,$4,$5,$6,$7,$8,$9)
      ON CONFLICT (entity_type, symbol, date)
      DO UPDATE SET open=$3, high=GREATEST(market_history.high,$4), low=LEAST(market_history.low,$5),
      close=$6, volume=$7, data_source=$8, updated_at=NOW()`,
-    [s.id, s.symbol, data.open, nextHigh, nextLow, data.price, data.volume, data.dataSource, dayStart]
+    [s.id, s.symbol, candleOpen, candleHigh, candleLow, data.price, data.volume, data.dataSource, candleTime]
   );
 
   await logBrokerActivity({

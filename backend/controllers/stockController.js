@@ -124,7 +124,12 @@ export const getStockDetails = asyncHandler(async (req, res) => {
   const since = new Date(Date.now() - days * 86400000);
 
   const [histRes, priceRes] = await Promise.all([
-    query('SELECT * FROM market_history WHERE stock_id = $1 AND date >= $2 ORDER BY date ASC', [stock.id, since]),
+    query(
+      `SELECT * FROM (
+         SELECT * FROM market_history WHERE stock_id = $1 AND date >= $2 ORDER BY date DESC LIMIT 120
+       ) sub ORDER BY date ASC`,
+      [stock.id, since]
+    ),
     query('SELECT * FROM stock_prices WHERE stock_id = $1 ORDER BY recorded_at DESC LIMIT 15', [stock.id]),
   ]);
 
@@ -297,14 +302,18 @@ export const updateStock = asyncHandler(async (req, res) => {
       ]
     );
 
-    const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    // Insert a brand-new candle for each manual price move so up/down changes form distinct candles
+    const candleTime = new Date(Math.floor(now.getTime() / 1000) * 1000);
+    const candleOpen = Number(s.current_price) > 0 ? Number(s.current_price) : baseOpen;
+    const candleHigh = Math.max(candleOpen, currentPrice);
+    const candleLow = Math.min(candleOpen, currentPrice);
     await query(
       `INSERT INTO market_history (stock_id, symbol, entity_type, open, high, low, close, volume, data_source, date)
        VALUES ($1,$2,'stock',$3,$4,$5,$6,$7,$8,$9)
        ON CONFLICT (entity_type, symbol, date)
-       DO UPDATE SET high=GREATEST(market_history.high,$4), low=LEAST(market_history.low,$5),
+       DO UPDATE SET open=$3, high=GREATEST(market_history.high,$4), low=LEAST(market_history.low,$5),
        close=$6, volume=$7, data_source=$8, updated_at=NOW()`,
-      [stock.id, stock.symbol, baseOpen, Math.max(dayHigh, currentPrice), Math.min(dayLow || currentPrice, currentPrice), currentPrice, nextVolume, nextSource, dayStart]
+      [stock.id, stock.symbol, candleOpen, candleHigh, candleLow, currentPrice, nextVolume, nextSource, candleTime]
     );
   }
 
