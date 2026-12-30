@@ -150,16 +150,25 @@ export default function MarketAreaChart({
 }) {
   const [chartType, setChartType] = useState(defaultChartType);
   const [liveData, setLiveData] = useState(data);
-  const [lastTickDir, setLastTickDir] = useState('up');
+  const [lastTickDir, setLastTickDir] = useState(positive ? 'up' : 'down');
 
   useEffect(() => {
-    setLiveData(Array.isArray(data) ? data : []);
+    const incoming = Array.isArray(data) ? data : [];
+    setLiveData((prev) => {
+      if (prev.length && incoming.length) {
+        const prevClose = Number(prev[prev.length - 1]?.close ?? 0);
+        const nextClose = Number(incoming[incoming.length - 1]?.close ?? 0);
+        if (nextClose > prevClose) setLastTickDir('up');
+        else if (nextClose < prevClose) setLastTickDir('down');
+      }
+      return incoming;
+    });
   }, [data]);
 
-  // Subtle live-terminal micro-ticks on the latest candle when viewing simulated data
+  // Subtle live-terminal micro-ticks only when backend data is strictly simulated
   useEffect(() => {
     if (!enableLiveSimulation || !Array.isArray(data) || data.length === 0) return;
-    const isSim = !data[data.length - 1]?.dataSource || data[data.length - 1]?.dataSource === 'simulated';
+    const isSim = data[data.length - 1]?.dataSource === 'simulated';
     if (!isSim) return;
 
     const timer = setInterval(() => {
@@ -168,17 +177,17 @@ export default function MarketAreaChart({
         const copy = [...prev];
         const last = { ...copy[copy.length - 1] };
         const base = Number(last.close || last.open || 100);
-        const pct = (Math.random() - 0.485) * 0.0045;
+        const pct = (Math.random() - 0.5) * 0.0024;
         const nextClose = Math.max(1, Number((base * (1 + pct)).toFixed(2)));
         last.close = nextClose;
         last.high = Number(Math.max(Number(last.high || nextClose), nextClose).toFixed(2));
         last.low = Number(Math.min(Number(last.low || nextClose), nextClose).toFixed(2));
-        last.volume = Math.round(Number(last.volume || 0) + Math.random() * 18000);
+        last.volume = Math.round(Number(last.volume || 0) + Math.random() * 8000);
         copy[copy.length - 1] = last;
         setLastTickDir(nextClose >= base ? 'up' : 'down');
         return copy;
       });
-    }, 2200);
+    }, 2500);
 
     return () => clearInterval(timer);
   }, [data, enableLiveSimulation]);

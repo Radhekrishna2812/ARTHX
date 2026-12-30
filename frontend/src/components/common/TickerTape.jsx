@@ -7,14 +7,12 @@ import { useLiveSync } from '../../utils/liveSync.js';
 export default function TickerTape() {
   const [items, setItems] = useState([]);
   const [marketStatus, setMarketStatus] = useState('open');
-  const [activeMode, setActiveMode] = useState('simulated');
 
   const loadTicker = async () => {
     try {
       const res = await apiRequest('/market/overview');
       if (!res?.data) return;
       setMarketStatus(res.data.marketStatus || 'open');
-      setActiveMode(res.data.activeDataMode || 'simulated');
       const idxItems = (res.data.indices || []).map((i) => ({
         label: i.name,
         symbol: i.symbol,
@@ -41,28 +39,7 @@ export default function TickerTape() {
     loadTicker();
   }, []);
 
-  useLiveSync(loadTicker, { intervalMs: 5000 });
-
-  // Gentle simulated ticks only when platform mode is simulated and for simulated items
-  useEffect(() => {
-    if (!items.length || marketStatus !== 'open' || activeMode !== 'simulated') return;
-    const timer = setInterval(() => {
-      setItems((prev) =>
-        prev.map((item) => {
-          if (item.source !== 'simulated') return item;
-          const delta = (Math.random() - 0.49) * 0.0025;
-          const nextVal = Math.max(1, item.numericValue * (1 + delta));
-          const nextPct = item.changePercent + delta * 100;
-          return {
-            ...item,
-            numericValue: Number(nextVal.toFixed(2)),
-            changePercent: Number(nextPct.toFixed(2)),
-          };
-        })
-      );
-    }, 2800);
-    return () => clearInterval(timer);
-  }, [items.length, marketStatus, activeMode]);
+  useLiveSync(loadTicker, { intervalMs: 4000 });
 
   if (!items.length) return null;
   const loop = [...items, ...items];

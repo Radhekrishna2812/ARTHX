@@ -1,6 +1,6 @@
 import { query } from '../config/db.js';
 import { mapIndex, mapStock, mapNews, mapHistory, mapMarketConfig } from '../db/mappers.js';
-import { getProviderStatus, syncMarketFromProvider } from '../services/marketDataService.js';
+import { getProviderStatus, syncMarketFromProvider, ensureFreshMarketData } from '../services/marketDataService.js';
 import { logBrokerActivity, getBrokerActorId } from '../services/activityLogger.js';
 import { asyncHandler, ApiError } from '../middleware/errorHandler.js';
 import { sanitizeEmail, sanitizeString } from '../utils/sanitize.js';
@@ -37,6 +37,9 @@ async function getOrCreateConfig() {
 }
 
 export const getMarketOverview = asyncHandler(async (_req, res) => {
+  if (process.env.VERCEL) {
+    await ensureFreshMarketData();
+  }
   const [configRow, idxRes, gainersRes, losersRes, featuredRes, newsRes, aggRes, sectorRes, compCountRes] =
     await Promise.all([
       getOrCreateConfig(),
@@ -195,7 +198,8 @@ export const getMarketHistory = asyncHandler(async (req, res) => {
 });
 
 export const triggerMarketSync = asyncHandler(async (req, res) => {
-  const result = await syncMarketFromProvider();
+  const includeHistory = req.body?.includeHistory !== false;
+  const result = await syncMarketFromProvider({ includeHistory, skipCache: true });
   const cfg = await getOrCreateConfig();
   await query("UPDATE market_configs SET last_synced_at = NOW(), updated_at = NOW() WHERE key = 'default'");
 
@@ -205,13 +209,15 @@ export const triggerMarketSync = asyncHandler(async (req, res) => {
     entityType: 'market_data',
     entityId: cfg.id,
     description: result.synced
-      ? `Synced ${result.updatedStocks} stock quotes from external market data provider.`
+      ? `Synced ${result.updatedStocks} stock(s) and ${result.updatedIndices || 0} index(es) from ${result.providerStatus?.provider || 'external'} feed.`
       : 'Checked external market data provider (not connected; database records retained).',
   });
 
   res.json({
     success: true,
-    message: result.synced ? `Synced ${result.updatedStocks} stock(s) from external provider.` : result.providerStatus.message,
+    message: result.synced
+      ? `Synced ${result.updatedStocks} stock(s) and ${result.updatedIndices || 0} index(es) from ${result.providerStatus?.provider || 'external'} feed.`
+      : result.providerStatus.message,
     data: result,
   });
 });

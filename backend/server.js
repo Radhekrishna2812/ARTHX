@@ -5,6 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { env } from './config/env.js';
 import { ensureDB } from './config/db.js';
+import { startMarketLiveFeed } from './services/marketDataService.js';
 import { securityHeaders, rateLimit } from './middleware/security.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 
@@ -125,6 +126,7 @@ async function start() {
     app.listen(env.port, '0.0.0.0', () => {
       console.log(`ARTHX running on http://localhost:${env.port} (LAN: http://0.0.0.0:${env.port})`);
       if (frontendDir) console.log(`Serving frontend from: ${frontendDir}`);
+      startMarketLiveFeed();
     });
   } catch (err) {
     console.error('Failed to start ARTHX API:', err.message);

@@ -133,8 +133,13 @@ export default function MarketManagementPage() {
             <p className="text-sm font-bold">
               External Data Provider:{' '}
               <span className={config.providerStatus?.connected ? 'text-[#16C784]' : 'text-amber-400'}>
-                {config.providerStatus?.connected ? config.providerStatus.provider : 'Not Connected'}
+                {config.providerStatus?.connected ? config.providerStatus.provider.toUpperCase() : 'Not Connected'}
               </span>
+              {config.providerStatus?.liveFluctuation && (
+                <span className="ml-2 inline-flex items-center rounded-full bg-[#16C784]/15 px-2 py-0.5 text-[10px] font-bold uppercase text-[#16C784]">
+                  Live Fluctuation On
+                </span>
+              )}
             </p>
             <p className="text-xs text-[var(--text-muted)] mt-0.5">{config.providerStatus?.message}</p>
           </div>

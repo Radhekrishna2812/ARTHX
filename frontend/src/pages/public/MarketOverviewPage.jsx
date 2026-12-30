@@ -30,6 +30,9 @@ export default function MarketOverviewPage() {
       if (!silent) {
         setHistory(res.data.benchmarkHistory || []);
         if (res.data.primaryIndex?.symbol) setSelectedSymbol(res.data.primaryIndex.symbol);
+      } else {
+        const histRes = await apiRequest(`/market/history?symbol=${selectedSymbol}&range=${range}`).catch(() => null);
+        if (histRes?.data?.length) setHistory(histRes.data);
       }
     } catch (err) {
       if (!silent) setError(err.message);
