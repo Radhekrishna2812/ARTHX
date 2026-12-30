@@ -24,6 +24,8 @@ let tickTimer = null;
 let tickInProgress = false;
 let cachedFluctuationSettings = null;
 let cachedFluctuationAt = 0;
+let cachedStockPlans = null;
+let cachedStockPlansAt = 0;
 let activeTickIntervalMs = 0;
 
 export function normalizeFluctuationSettings(raw = {}) {
@@ -77,15 +79,121 @@ export function applyFluctuationSettings(settings) {
   return normalized;
 }
 
-function rescheduleTickTimer(settings) {
-  const nextMs = Math.max(2000, Number(settings.tickIntervalSec || 5) * 1000);
-  if (tickTimer && activeTickIntervalMs === nextMs && settings.enabled) return;
+export async function getStockFluctuationPlans({ forceRefresh = false } = {}) {
+  if (!forceRefresh && cachedStockPlans && Date.now() - cachedStockPlansAt < 2000) {
+    return cachedStockPlans;
+  }
+  try {
+    const res = await query("SELECT platform_settings FROM market_configs WHERE key = 'default' LIMIT 1");
+    const raw = res.rows[0]?.platform_settings?.stockFluctuations;
+    cachedStockPlans = raw && typeof raw === 'object' ? { ...raw } : {};
+    cachedStockPlansAt = Date.now();
+  } catch {
+    if (!cachedStockPlans) cachedStockPlans = {};
+  }
+  return cachedStockPlans;
+}
+
+async function persistStockFluctuationPlans(plans) {
+  const existing = await query("SELECT platform_settings FROM market_configs WHERE key = 'default' LIMIT 1");
+  const currentPlatform =
+    existing.rows[0]?.platform_settings && typeof existing.rows[0].platform_settings === 'object'
+      ? { ...existing.rows[0].platform_settings }
+      : {};
+  currentPlatform.stockFluctuations = plans;
+
+  if (existing.rows[0]) {
+    await query(
+      `UPDATE market_configs SET platform_settings = $1::jsonb, updated_at = NOW() WHERE key = 'default'`,
+      [JSON.stringify(currentPlatform)]
+    );
+  } else {
+    await query(
+      `INSERT INTO market_configs (key, market_status, active_data_mode, default_currency, platform_settings)
+       VALUES ('default', 'open', 'live', 'INR', $1::jsonb)`,
+      [JSON.stringify(currentPlatform)]
+    );
+  }
+  cachedStockPlans = { ...plans };
+  cachedStockPlansAt = Date.now();
+}
+
+export async function setStockFluctuationPlan({
+  symbol,
+  startPrice,
+  targetPrice,
+  durationSeconds,
+  stepSeconds = 5,
+  holdTarget = true,
+  updatedByName = 'Broker/Admin',
+}) {
+  const sym = String(symbol || '').toUpperCase().trim();
+  const sPrice = round2(Math.max(0.01, Number(startPrice)));
+  const tPrice = round2(Math.max(0.01, Number(targetPrice)));
+  const dur = Math.max(2, Math.min(86400, Math.round(Number(durationSeconds) || 60)));
+  const step = Math.max(1, Math.min(dur, Math.min(300, Math.round(Number(stepSeconds) || 5))));
+  const now = Date.now();
+
+  const plans = { ...(await getStockFluctuationPlans({ forceRefresh: true })) };
+  const plan = {
+    symbol: sym,
+    enabled: true,
+    status: 'running',
+    direction: tPrice < sPrice ? 'down' : tPrice > sPrice ? 'up' : 'flat',
+    startPrice: sPrice,
+    targetPrice: tPrice,
+    durationSeconds: dur,
+    stepSeconds: step,
+    holdTarget: Boolean(holdTarget),
+    startedAt: new Date(now).toISOString(),
+    endsAt: new Date(now + dur * 1000).toISOString(),
+    lastStepAt: new Date(now).toISOString(),
+    completedAt: null,
+    updatedByName,
+  };
+  plans[sym] = plan;
+  await persistStockFluctuationPlans(plans);
+  anchorPrices.set(`stock:${sym}`, tPrice);
+
+  const settings = await getFluctuationSettings();
+  rescheduleTickTimer(settings, plans);
+  return plan;
+}
+
+export async function clearStockFluctuationPlan(symbol) {
+  const sym = String(symbol || '').toUpperCase().trim();
+  const plans = { ...(await getStockFluctuationPlans({ forceRefresh: true })) };
+  if (!plans[sym]) return { cleared: false };
+  delete plans[sym];
+  await persistStockFluctuationPlans(plans);
+
+  const settings = await getFluctuationSettings();
+  rescheduleTickTimer(settings, plans);
+  return { cleared: true, symbol: sym };
+}
+
+function getEffectiveTickIntervalMs(settings, plans = cachedStockPlans || {}) {
+  let minSec = settings?.enabled ? Math.max(2, Number(settings.tickIntervalSec || 5)) : Infinity;
+  let hasRunningPlan = false;
+  for (const plan of Object.values(plans || {})) {
+    if (plan?.enabled && plan?.status === 'running') {
+      hasRunningPlan = true;
+      minSec = Math.min(minSec, Math.max(1, Number(plan.stepSeconds || 5)));
+    }
+  }
+  if (!hasRunningPlan && !settings?.enabled) return 0;
+  return Math.max(1000, Math.round(minSec * 1000));
+}
+
+function rescheduleTickTimer(settings, plans = cachedStockPlans || {}) {
+  const nextMs = getEffectiveTickIntervalMs(settings, plans);
+  if (tickTimer && activeTickIntervalMs === nextMs && nextMs > 0) return;
   if (tickTimer) {
     clearInterval(tickTimer);
     tickTimer = null;
     activeTickIntervalMs = 0;
   }
-  if (!settings.enabled || process.env.VERCEL) return;
+  if (nextMs <= 0 || process.env.VERCEL) return;
   activeTickIntervalMs = nextMs;
   tickTimer = setInterval(() => {
     runLivePriceTick().catch(() => {});
@@ -458,9 +566,10 @@ export async function syncMarketFromProvider({ includeHistory = false, skipCache
 
   syncInProgress = true;
   try {
-    const [stocksRes, indicesRes] = await Promise.all([
+    const [stocksRes, indicesRes, activePlans] = await Promise.all([
       query("SELECT id, symbol, exchange, sparkline, week52_high, week52_low, volume FROM stocks WHERE listing_status = 'active' LIMIT 50"),
       query("SELECT id, symbol, exchange, sparkline FROM market_indices WHERE status = 'active' LIMIT 20"),
+      getStockFluctuationPlans({ forceRefresh: true }),
     ]);
 
     let updatedStocks = 0;
@@ -470,6 +579,10 @@ export async function syncMarketFromProvider({ includeHistory = false, skipCache
 
     await Promise.all(
       stocksRes.rows.map(async (stock) => {
+        const plan = activePlans?.[stock.symbol];
+        if (plan?.enabled && (plan.status === 'running' || (plan.status === 'completed' && plan.holdTarget))) {
+          return;
+        }
         const res = await fetchExternalQuote(stock.symbol, {
           exchange: stock.exchange,
           entityType: 'stock',
@@ -615,17 +728,145 @@ export async function syncMarketFromProvider({ includeHistory = false, skipCache
  * so prices fluctuate smoothly across all panels (Public, User, Broker, Admin, Trading)
  * while staying anchored near real exchange prices.
  */
+export async function processStockFluctuationPlans() {
+  const plans = await getStockFluctuationPlans({ forceRefresh: true });
+  const runningEntries = Object.values(plans).filter((p) => p?.enabled && p?.status === 'running');
+  if (!runningEntries.length) return { processed: 0 };
+
+  const now = Date.now();
+  const dayStart = new Date(Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate()));
+  let processed = 0;
+  let dirty = false;
+
+  const symbols = runningEntries.map((p) => p.symbol);
+  const stocksRes = await query(
+    `SELECT id, symbol, current_price, previous_close, open_price, day_high, day_low,
+            week52_high, week52_low, volume, sparkline
+     FROM stocks WHERE symbol = ANY($1::text[])`,
+    [symbols]
+  );
+  const bySymbol = new Map(stocksRes.rows.map((r) => [r.symbol, r]));
+
+  for (const plan of runningEntries) {
+    const s = bySymbol.get(plan.symbol);
+    if (!s) continue;
+
+    const startedMs = new Date(plan.startedAt).getTime();
+    const endsMs = new Date(plan.endsAt).getTime();
+    const lastStepMs = new Date(plan.lastStepAt || plan.startedAt).getTime();
+    const stepMs = Math.max(1000, Number(plan.stepSeconds || 5) * 1000);
+    const isFinished = now >= endsMs;
+
+    if (!isFinished && now - lastStepMs < stepMs - 150) {
+      continue;
+    }
+
+    const totalMs = Math.max(1000, endsMs - startedMs);
+    const progress = isFinished ? 1 : Math.min(1, Math.max(0, (now - startedMs) / totalMs));
+    const startPrice = Number(plan.startPrice);
+    const targetPrice = Number(plan.targetPrice);
+    const delta = targetPrice - startPrice;
+    const baseNext = startPrice + delta * progress;
+
+    let nextPrice;
+    if (isFinished) {
+      nextPrice = round2(targetPrice);
+    } else {
+      const approxSteps = Math.max(1, totalMs / stepMs);
+      const wobble = (Math.random() - 0.5) * Math.abs(delta / approxSteps) * 0.25;
+      const candidate = baseNext + wobble;
+      const minBound = Math.min(startPrice, targetPrice);
+      const maxBound = Math.max(startPrice, targetPrice);
+      nextPrice = round2(Math.max(0.01, Math.min(maxBound, Math.max(minBound, candidate))));
+    }
+
+    const prevClose = Number(s.previous_close || startPrice || nextPrice);
+    const change = round2(nextPrice - prevClose);
+    const changePercent = prevClose > 0 ? round2((change / prevClose) * 100) : 0;
+    const openPrice = Number(s.open_price || prevClose || nextPrice);
+    const dayHigh = round2(Math.max(Number(s.day_high || nextPrice), nextPrice));
+    const dayLow = round2(
+      Number(s.day_low || 0) > 0 ? Math.min(Number(s.day_low), nextPrice) : nextPrice
+    );
+    const w52High = round2(Math.max(Number(s.week52_high || nextPrice), nextPrice));
+    const w52Low = round2(
+      Number(s.week52_low || 0) > 0 ? Math.min(Number(s.week52_low), nextPrice) : nextPrice
+    );
+    const nextVol = Math.round(Number(s.volume || 0) + Math.random() * 5500);
+    const spark = Array.isArray(s.sparkline) ? [...s.sparkline.slice(-11), nextPrice] : [nextPrice];
+    const nextSource = isFinished ? 'manual' : 'simulated';
+
+    await query(
+      `UPDATE stocks SET current_price=$1, change=$2, change_percent=$3, day_high=$4, day_low=$5,
+       week52_high=$6, week52_low=$7, volume=$8, sparkline=$9::jsonb, data_source=$10,
+       last_price_updated_at=NOW(), updated_at=NOW()
+       WHERE id=$11`,
+      [nextPrice, change, changePercent, dayHigh, dayLow, w52High, w52Low, nextVol, JSON.stringify(spark), nextSource, s.id]
+    );
+
+    await query(
+      `INSERT INTO market_history (stock_id, symbol, entity_type, open, high, low, close, volume, data_source, date)
+       VALUES ($1,$2,'stock',$3,$4,$5,$6,$7,$8,$9)
+       ON CONFLICT (entity_type, symbol, date)
+       DO UPDATE SET high=GREATEST(market_history.high,$4), low=LEAST(market_history.low,$5),
+       close=$6, volume=$7, data_source=$8, updated_at=NOW()`,
+      [s.id, s.symbol, openPrice, dayHigh, dayLow, nextPrice, nextVol, nextSource, dayStart]
+    );
+
+    anchorPrices.set(`stock:${s.symbol}`, nextPrice);
+    const updatedPlan = { ...plan, lastStepAt: new Date(now).toISOString() };
+    if (isFinished) {
+      updatedPlan.status = 'completed';
+      updatedPlan.completedAt = new Date(now).toISOString();
+      if (!updatedPlan.holdTarget) {
+        delete plans[s.symbol];
+      } else {
+        plans[s.symbol] = updatedPlan;
+      }
+      await query(
+        `INSERT INTO stock_prices (stock_id, symbol, price, previous_close, change, change_percent, volume, open, high, low, data_source, notes, recorded_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'manual',$11,NOW())`,
+        [
+          s.id, s.symbol, nextPrice, prevClose, change, changePercent, nextVol,
+          openPrice, dayHigh, dayLow,
+          `Auto fluctuation reached target ${nextPrice} (from ${startPrice} over ${plan.durationSeconds}s)`,
+        ]
+      );
+    } else {
+      plans[s.symbol] = updatedPlan;
+    }
+
+    dirty = true;
+    processed += 1;
+  }
+
+  if (dirty) {
+    await persistStockFluctuationPlans(plans);
+  }
+  return { processed };
+}
+
 export async function runLivePriceTick() {
   if (tickInProgress) return { ticked: false };
   tickInProgress = true;
   try {
-    const settings = await getFluctuationSettings();
-    if (!settings.enabled) return { ticked: false, reason: 'FLUCTUATION_DISABLED' };
-    rescheduleTickTimer(settings);
+    const [settings, planRes, plans] = await Promise.all([
+      getFluctuationSettings(),
+      processStockFluctuationPlans().catch(() => ({ processed: 0 })),
+      getStockFluctuationPlans(),
+    ]);
+    rescheduleTickTimer(settings, plans);
+
+    if (!settings.enabled) {
+      if (planRes.processed > 0) lastTickTimestamp = Date.now();
+      return { ticked: planRes.processed > 0, updated: planRes.processed, reason: 'GLOBAL_FLUCTUATION_DISABLED' };
+    }
 
     const cfgRes = await query("SELECT market_status FROM market_configs WHERE key = 'default' LIMIT 1");
     const marketStatus = cfgRes.rows[0]?.market_status || 'open';
-    if (marketStatus !== 'open') return { ticked: false, reason: 'MARKET_CLOSED' };
+    if (marketStatus !== 'open') {
+      return { ticked: planRes.processed > 0, updated: planRes.processed, reason: 'MARKET_CLOSED' };
+    }
 
     const stockMaxStep = settings.maxStepPercent / 100;
     const stockMaxBandRatio = settings.maxBandPercent / 100;
@@ -647,9 +888,13 @@ export async function runLivePriceTick() {
     const now = new Date();
     const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
 
-    let updated = 0;
+    let updated = planRes.processed || 0;
     await Promise.all([
       ...stocksRes.rows.map(async (s) => {
+        const plan = plans?.[s.symbol];
+        if (plan?.enabled && (plan.status === 'running' || (plan.status === 'completed' && plan.holdTarget))) {
+          return;
+        }
         if (s.data_source === 'manual') return;
         const current = Number(s.current_price || 0);
         if (!Number.isFinite(current) || current <= 0) return;
@@ -765,8 +1010,11 @@ export async function startMarketLiveFeed() {
     syncTimer.unref?.();
   }
 
-  const settings = await getFluctuationSettings({ forceRefresh: true });
-  rescheduleTickTimer(settings);
+  const [settings, plans] = await Promise.all([
+    getFluctuationSettings({ forceRefresh: true }),
+    getStockFluctuationPlans({ forceRefresh: true }),
+  ]);
+  rescheduleTickTimer(settings, plans);
 
   console.log(
     `Market live feed started (provider=${status.provider}, syncEvery=${env.marketDataSyncIntervalMs}ms, liveTick=${settings.enabled}, tickEvery=${settings.tickIntervalSec}s, maxStep=${settings.maxStepPercent}%, maxBand=${settings.maxBandPercent}%)`
@@ -788,12 +1036,19 @@ export function stopMarketLiveFeed() {
 export async function ensureFreshMarketData() {
   if (tickInProgress || syncInProgress) return;
   const status = getProviderStatus();
-  const settings = await getFluctuationSettings();
+  const [settings, plans] = await Promise.all([
+    getFluctuationSettings(),
+    getStockFluctuationPlans(),
+  ]);
+  const hasRunningPlan = Object.values(plans || {}).some((p) => p?.enabled && p?.status === 'running');
   const now = Date.now();
-  const tickIntervalMs = Math.max(2000, settings.tickIntervalSec * 1000);
+  const tickIntervalMs = getEffectiveTickIntervalMs(settings, plans);
+  if (hasRunningPlan) {
+    await processStockFluctuationPlans().catch(() => {});
+  }
   if (status.configured && now - lastSyncTimestamp > Math.max(env.marketDataSyncIntervalMs, 30000)) {
     await syncMarketFromProvider({ includeHistory: false, skipCache: false }).catch(() => {});
-  } else if (settings.enabled && now - lastTickTimestamp > tickIntervalMs) {
+  } else if (tickIntervalMs > 0 && now - lastTickTimestamp > tickIntervalMs) {
     await runLivePriceTick().catch(() => {});
   }
 }

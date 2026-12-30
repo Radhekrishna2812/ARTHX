@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Plus, Pencil, Trash2, Search, Check, X } from 'lucide-react';
+import { Plus, Pencil, Trash2, Search, Check, X, Activity, Square } from 'lucide-react';
 import { apiRequest } from '../../services/api.js';
 import { useToast } from '../../context/ToastContext.jsx';
 import Modal from '../../components/common/Modal.jsx';
@@ -27,6 +27,16 @@ const EMPTY_FORM = {
   isFeatured: false,
 };
 
+const EMPTY_FLUCTUATION = {
+  enabled: false,
+  targetPrice: '',
+  durationSeconds: 60,
+  stepSeconds: 5,
+  holdTarget: true,
+};
+
+const TARGET_PRESETS = [-1, -2, -5, -10, -20, 2, 5, 10];
+
 export default function StockManagementPage() {
   const toast = useToast();
   const [stocks, setStocks] = useState([]);
@@ -39,6 +49,8 @@ export default function StockManagementPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState(null);
   const [form, setForm] = useState(EMPTY_FORM);
+  const [fluctuation, setFluctuation] = useState(EMPTY_FLUCTUATION);
+  const [clearingPlan, setClearingPlan] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [inlineEditId, setInlineEditId] = useState(null);
@@ -81,6 +93,7 @@ export default function StockManagementPage() {
   const openCreate = () => {
     setEditing(null);
     setForm(EMPTY_FORM);
+    setFluctuation(EMPTY_FLUCTUATION);
     setModalOpen(true);
   };
 
@@ -103,7 +116,51 @@ export default function StockManagementPage() {
       dataSource: stock.dataSource || 'manual',
       isFeatured: Boolean(stock.isFeatured),
     });
+    const plan = stock.fluctuationPlan;
+    setFluctuation(
+      plan?.enabled
+        ? {
+            enabled: true,
+            targetPrice: plan.targetPrice ?? '',
+            durationSeconds: plan.durationSeconds ?? 60,
+            stepSeconds: plan.stepSeconds ?? 5,
+            holdTarget: plan.holdTarget !== false,
+          }
+        : {
+            enabled: false,
+            targetPrice: '',
+            durationSeconds: 60,
+            stepSeconds: 5,
+            holdTarget: true,
+          }
+    );
     setModalOpen(true);
+  };
+
+  const applyTargetPreset = (pct) => {
+    const base = Number(form.currentPrice || editing?.currentPrice || 0);
+    if (!Number.isFinite(base) || base <= 0) return;
+    const next = Math.max(0.01, Number((base * (1 + pct / 100)).toFixed(2)));
+    setFluctuation((prev) => ({ ...prev, enabled: true, targetPrice: String(next) }));
+  };
+
+  const handleClearPlan = async () => {
+    if (!editing) return;
+    setClearingPlan(true);
+    try {
+      const res = await apiRequest(`/stocks/${editing._id}/fluctuation`, { method: 'DELETE' });
+      setFluctuation(EMPTY_FLUCTUATION);
+      setEditing((prev) => (prev ? { ...prev, fluctuationPlan: null } : prev));
+      setStocks((prev) =>
+        prev.map((s) => (s._id === editing._id ? { ...s, fluctuationPlan: null } : s))
+      );
+      notifyStockDataChanged({ stockId: editing._id, symbol: editing.symbol });
+      toast.success(res.message);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setClearingPlan(false);
+    }
   };
 
   const handleCompanyPick = (companyId) => {
@@ -136,11 +193,42 @@ export default function StockManagementPage() {
           method: 'PUT',
           body: JSON.stringify(payload),
         });
+        let updatedPlan = editing.fluctuationPlan || null;
+        if (fluctuation.enabled) {
+          const tPrice = Number(fluctuation.targetPrice);
+          const durSec = Number(fluctuation.durationSeconds);
+          const stepSec = Number(fluctuation.stepSeconds || 5);
+          if (!Number.isFinite(tPrice) || tPrice <= 0) {
+            toast.error('Please enter a valid target price for auto fluctuation.');
+            setSaving(false);
+            return;
+          }
+          if (!Number.isFinite(durSec) || durSec < 2 || durSec > 86400) {
+            toast.error('Duration must be between 2 and 86400 seconds.');
+            setSaving(false);
+            return;
+          }
+          const planRes = await apiRequest(`/stocks/${editing._id}/fluctuation`, {
+            method: 'PUT',
+            body: JSON.stringify({
+              startPrice: payload.currentPrice > 0 ? payload.currentPrice : Number(editing.currentPrice || 0),
+              targetPrice: tPrice,
+              durationSeconds: durSec,
+              stepSeconds: Math.max(1, Math.min(durSec, stepSec)),
+              holdTarget: Boolean(fluctuation.holdTarget),
+            }),
+          });
+          updatedPlan = planRes.data || null;
+          toast.success(planRes.message);
+        } else {
+          toast.success(res.message);
+        }
         if (res.data) {
-          setStocks((prev) => prev.map((s) => (s._id === editing._id ? { ...s, ...res.data } : s)));
+          setStocks((prev) =>
+            prev.map((s) => (s._id === editing._id ? { ...s, ...res.data, fluctuationPlan: updatedPlan } : s))
+          );
         }
         notifyStockDataChanged({ stockId: editing._id, symbol: res.data?.symbol || form.symbol, price: payload.currentPrice });
-        toast.success(res.message);
       } else {
         const res = await apiRequest('/stocks', {
           method: 'POST',
@@ -276,6 +364,21 @@ export default function StockManagementPage() {
                         {s.isFeatured && (
                           <span className="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-amber-400/15 text-amber-400">
                             Featured
+                          </span>
+                        )}
+                        {s.fluctuationPlan?.enabled && (
+                          <span
+                            className={`ml-1 text-[10px] px-1.5 py-0.5 rounded font-bold ${
+                              s.fluctuationPlan.direction === 'down'
+                                ? 'bg-[#EA3943]/15 text-[#EA3943]'
+                                : 'bg-[#16C784]/15 text-[#16C784]'
+                            }`}
+                          >
+                            {s.fluctuationPlan.status === 'completed'
+                              ? 'HOLD'
+                              : s.fluctuationPlan.direction === 'down'
+                              ? 'AUTO ↓'
+                              : 'AUTO ↑'}
                           </span>
                         )}
                       </p>
@@ -458,6 +561,154 @@ export default function StockManagementPage() {
             />
             Feature on public landing page
           </label>
+
+          {/* Per-Stock Timed Auto Fluctuation Control */}
+          {editing && (() => {
+            const startVal = Number(form.currentPrice || editing.currentPrice || 0);
+            const targetVal = Number(fluctuation.targetPrice);
+            const durVal = Math.max(2, Number(fluctuation.durationSeconds) || 0);
+            const stepVal = Math.max(1, Math.min(durVal, Number(fluctuation.stepSeconds) || 5));
+            const hasTargetPreview =
+              fluctuation.enabled &&
+              Number.isFinite(startVal) &&
+              startVal > 0 &&
+              Number.isFinite(targetVal) &&
+              targetVal > 0;
+            const diff = hasTargetPreview ? targetVal - startVal : 0;
+            const diffPct = hasTargetPreview ? (diff / startVal) * 100 : 0;
+            const numSteps = Math.max(1, Math.round(durVal / stepVal));
+            const perStep = hasTargetPreview ? Math.abs(diff) / numSteps : 0;
+            const existingPlan = editing.fluctuationPlan;
+            const remSec =
+              existingPlan?.status === 'running' && existingPlan?.endsAt
+                ? Math.max(0, Math.round((new Date(existingPlan.endsAt).getTime() - Date.now()) / 1000))
+                : 0;
+
+            return (
+              <div className="rounded-2xl border border-[#16C784]/30 bg-[var(--surface-elevated)]/55 p-4 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 text-sm font-bold text-[var(--text)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(fluctuation.enabled)}
+                      onChange={(e) => setFluctuation({ ...fluctuation, enabled: e.target.checked })}
+                      className="accent-[#16C784] w-4 h-4"
+                    />
+                    <Activity className="w-4 h-4 text-[#16C784]" />
+                    Auto Price Fluctuation (Timed Move)
+                  </label>
+                  {existingPlan?.enabled && (
+                    <button
+                      type="button"
+                      disabled={clearingPlan}
+                      onClick={handleClearPlan}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#EA3943]/40 bg-[#EA3943]/10 text-[#EA3943] text-[11px] font-bold hover:bg-[#EA3943]/20 transition-colors"
+                    >
+                      <Square className="w-3 h-3" />
+                      {clearingPlan ? 'Stopping...' : 'Stop & Resume Live'}
+                    </button>
+                  )}
+                </div>
+
+                {existingPlan?.enabled && (
+                  <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                    Active plan:{' '}
+                    <strong className={existingPlan.direction === 'down' ? 'text-[#EA3943]' : 'text-[#16C784]'}>
+                      {formatCurrency(existingPlan.startPrice, form.currency)} → {formatCurrency(existingPlan.targetPrice, form.currency)}
+                    </strong>{' '}
+                    ({existingPlan.status === 'completed' ? 'Holding target' : `${remSec}s left`} · every {existingPlan.stepSeconds}s)
+                  </p>
+                )}
+
+                {fluctuation.enabled && (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[10px] uppercase font-bold text-[var(--text-muted)] mr-1">Quick Set:</span>
+                      {TARGET_PRESETS.map((pct) => (
+                        <button
+                          key={pct}
+                          type="button"
+                          onClick={() => applyTargetPreset(pct)}
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-bold border transition-colors ${
+                            pct < 0
+                              ? 'border-[#EA3943]/35 bg-[#EA3943]/10 text-[#EA3943] hover:bg-[#EA3943]/20'
+                              : 'border-[#16C784]/35 bg-[#16C784]/10 text-[#16C784] hover:bg-[#16C784]/20'
+                          }`}
+                        >
+                          {pct > 0 ? `+${pct}%` : `${pct}%`}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="grid sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="arthx-label">Target Price</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0.01"
+                          required={fluctuation.enabled}
+                          value={fluctuation.targetPrice}
+                          onChange={(e) => setFluctuation({ ...fluctuation, targetPrice: e.target.value })}
+                          placeholder={String(Math.max(1, Number((startVal * 0.95).toFixed(2))))}
+                          className="arthx-input tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label className="arthx-label">Duration (seconds)</label>
+                        <input
+                          type="number"
+                          step="1"
+                          min="2"
+                          max="86400"
+                          required={fluctuation.enabled}
+                          value={fluctuation.durationSeconds}
+                          onChange={(e) => setFluctuation({ ...fluctuation, durationSeconds: e.target.value })}
+                          className="arthx-input tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label className="arthx-label">Step Every (seconds)</label>
+                        <input
+                          type="number"
+                          step="1"
+                          min="1"
+                          max="300"
+                          required={fluctuation.enabled}
+                          value={fluctuation.stepSeconds}
+                          onChange={(e) => setFluctuation({ ...fluctuation, stepSeconds: e.target.value })}
+                          className="arthx-input tabular-nums"
+                        />
+                      </div>
+                    </div>
+
+                    <label className="inline-flex items-center gap-2 text-xs text-[var(--text-muted)] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(fluctuation.holdTarget)}
+                        onChange={(e) => setFluctuation({ ...fluctuation, holdTarget: e.target.checked })}
+                        className="accent-[#16C784] w-3.5 h-3.5"
+                      />
+                      Hold target price after reaching it (prevent live feed from resetting it)
+                    </label>
+
+                    {hasTargetPreview && (
+                      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-xs tabular-nums">
+                        <span className="font-semibold text-[var(--text-muted)]">Preview: </span>
+                        <strong className="text-[var(--text)]">{formatCurrency(startVal, form.currency)}</strong>
+                        {' → '}
+                        <strong className={diff < 0 ? 'text-[#EA3943]' : diff > 0 ? 'text-[#16C784]' : 'text-[var(--text)]'}>
+                          {formatCurrency(targetVal, form.currency)} ({formatSignedCurrency(diff, form.currency)} / {formatPercent(diffPct)})
+                        </strong>
+                        {' '}in <strong>{durVal}s</strong> · ~{formatCurrency(perStep, form.currency)}{' '}
+                        {diff < 0 ? 'down' : diff > 0 ? 'up' : ''} every <strong>{stepVal}s</strong>.
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           <div className="flex justify-end gap-3 pt-4 border-t border-[var(--border)]">
             <button type="button" onClick={() => setModalOpen(false)} className="arthx-btn-secondary">Cancel</button>

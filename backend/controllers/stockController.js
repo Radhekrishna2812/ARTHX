@@ -1,6 +1,12 @@
 import { query } from '../config/db.js';
 import { mapStock, mapHistory, mapStockPrice } from '../db/mappers.js';
 import { logBrokerActivity, getBrokerActorId } from '../services/activityLogger.js';
+import {
+  getStockFluctuationPlans,
+  setStockFluctuationPlan,
+  clearStockFluctuationPlan,
+  processStockFluctuationPlans,
+} from '../services/marketDataService.js';
 import { asyncHandler, ApiError } from '../middleware/errorHandler.js';
 import { validateStockPayload } from '../validators/marketValidators.js';
 import { getPagination, isValidUuid, sanitizeString } from '../utils/sanitize.js';
@@ -57,18 +63,22 @@ export const listStocks = asyncHandler(async (req, res) => {
   if (req.query.mover === 'gainers' && !req.query.sort) orderBy = 's.change_percent DESC';
   if (req.query.mover === 'losers' && !req.query.sort) orderBy = 's.change_percent ASC';
 
+  if (process.env.VERCEL) {
+    await processStockFluctuationPlans().catch(() => {});
+  }
   const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const [rowsRes, countRes, exRes, secRes] = await Promise.all([
+  const [rowsRes, countRes, exRes, secRes, plans] = await Promise.all([
     query(`${STOCK_JOIN} ${clause} ORDER BY ${orderBy} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`, [...params, limit, skip]),
     query(`SELECT COUNT(*)::int AS cnt FROM stocks s ${clause}`, params),
     query('SELECT DISTINCT exchange FROM stocks ORDER BY exchange ASC'),
     query('SELECT DISTINCT sector FROM stocks ORDER BY sector ASC'),
+    getStockFluctuationPlans(),
   ]);
 
   const total = countRes.rows[0].cnt;
   res.json({
     success: true,
-    data: rowsRes.rows.map((r) => mapStock(r)),
+    data: rowsRes.rows.map((r) => ({ ...mapStock(r), fluctuationPlan: plans?.[r.symbol] || null })),
     filters: {
       exchanges: exRes.rows.map((r) => r.exchange),
       sectors: secRes.rows.map((r) => r.sector),
@@ -96,13 +106,17 @@ export const getLosers = asyncHandler(async (req, res) => {
 });
 
 export const getStockDetails = asyncHandler(async (req, res) => {
+  if (process.env.VERCEL) {
+    await processStockFluctuationPlans().catch(() => {});
+  }
   const idOrSymbol = req.params.symbol;
   const r = isValidUuid(idOrSymbol)
     ? await query(`${STOCK_JOIN} WHERE s.id = $1 LIMIT 1`, [idOrSymbol])
     : await query(`${STOCK_JOIN} WHERE s.symbol = $1 LIMIT 1`, [idOrSymbol.toUpperCase()]);
 
   if (!r.rows[0]) throw new ApiError(404, 'Stock listing not found.');
-  const stock = mapStock(r.rows[0]);
+  const plans = await getStockFluctuationPlans();
+  const stock = { ...mapStock(r.rows[0]), fluctuationPlan: plans?.[r.rows[0].symbol] || null };
 
   const range = String(req.query.range || '3M').toUpperCase();
   const rangeDaysMap = { '1W': 7, '1M': 30, '3M': 90, '6M': 180, '1Y': 365, ALL: 3650 };
@@ -319,6 +333,7 @@ export const deleteStock = asyncHandler(async (req, res) => {
   const s = existing.rows[0];
 
   await query('DELETE FROM stocks WHERE id = $1', [s.id]);
+  await clearStockFluctuationPlan(s.symbol).catch(() => {});
   // Clean deleted stock ID from watchlists jsonb arrays
   await query(
     `UPDATE watchlists SET stock_ids = COALESCE(
@@ -337,4 +352,82 @@ export const deleteStock = asyncHandler(async (req, res) => {
   });
 
   res.json({ success: true, message: 'Stock listing deleted successfully.' });
+});
+
+export const setStockFluctuation = asyncHandler(async (req, res) => {
+  const existing = await query('SELECT * FROM stocks WHERE id = $1 LIMIT 1', [req.params.id]);
+  if (!existing.rows[0]) throw new ApiError(404, 'Stock listing not found.');
+  const s = existing.rows[0];
+
+  const targetPrice = Number(req.body?.targetPrice);
+  const durationSeconds = Number(req.body?.durationSeconds);
+  const stepSeconds = req.body?.stepSeconds !== undefined ? Number(req.body.stepSeconds) : 5;
+  const holdTarget = req.body?.holdTarget !== undefined ? Boolean(req.body.holdTarget) : true;
+  const startPrice =
+    req.body?.startPrice !== undefined && Number(req.body.startPrice) > 0
+      ? Number(req.body.startPrice)
+      : Number(s.current_price || 0);
+
+  if (!Number.isFinite(targetPrice) || targetPrice <= 0) {
+    throw new ApiError(400, 'Please enter a valid target price greater than 0.');
+  }
+  if (!Number.isFinite(durationSeconds) || durationSeconds < 2 || durationSeconds > 86400) {
+    throw new ApiError(400, 'Duration must be between 2 and 86400 seconds.');
+  }
+  if (!Number.isFinite(stepSeconds) || stepSeconds < 1 || stepSeconds > 300) {
+    throw new ApiError(400, 'Step interval must be between 1 and 300 seconds.');
+  }
+  if (!Number.isFinite(startPrice) || startPrice <= 0) {
+    throw new ApiError(400, 'Current stock price must be greater than 0.');
+  }
+
+  const plan = await setStockFluctuationPlan({
+    symbol: s.symbol,
+    startPrice,
+    targetPrice,
+    durationSeconds,
+    stepSeconds,
+    holdTarget,
+    updatedByName: req.user?.name || req.user?.email || 'Broker/Admin',
+  });
+
+  await logBrokerActivity({
+    broker: req.user,
+    action: 'UPDATE',
+    entityType: 'stock_fluctuation',
+    entityId: s.id,
+    description: `Scheduled auto fluctuation for ${s.symbol}: ${plan.startPrice} → ${plan.targetPrice} over ${plan.durationSeconds}s (every ${plan.stepSeconds}s).`,
+    metadata: plan,
+  });
+
+  res.json({
+    success: true,
+    message: `${s.symbol} auto-fluctuation started: ${plan.startPrice} → ${plan.targetPrice} over ${plan.durationSeconds}s.`,
+    data: plan,
+  });
+});
+
+export const clearStockFluctuation = asyncHandler(async (req, res) => {
+  const existing = await query('SELECT id, symbol FROM stocks WHERE id = $1 LIMIT 1', [req.params.id]);
+  if (!existing.rows[0]) throw new ApiError(404, 'Stock listing not found.');
+  const s = existing.rows[0];
+
+  await clearStockFluctuationPlan(s.symbol);
+  await query(
+    `UPDATE stocks SET data_source = 'live', updated_at = NOW() WHERE id = $1 AND data_source IN ('simulated', 'manual')`,
+    [s.id]
+  ).catch(() => {});
+
+  await logBrokerActivity({
+    broker: req.user,
+    action: 'UPDATE',
+    entityType: 'stock_fluctuation',
+    entityId: s.id,
+    description: `Cleared auto fluctuation plan for ${s.symbol} and resumed live market feed.`,
+  });
+
+  res.json({
+    success: true,
+    message: `${s.symbol} auto-fluctuation stopped. Live feed resumed.`,
+  });
 });
