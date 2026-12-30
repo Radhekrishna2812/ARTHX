@@ -1,5 +1,6 @@
 import bcrypt from 'bcryptjs';
 import { connectDB, query, closeDB } from '../config/db.js';
+import { MAX_ADMINS } from '../db/mappers.js';
 
 async function run() {
   await connectDB();
@@ -7,6 +8,14 @@ async function run() {
   // Replace/upsert dedicated hidden Admin account with requested username
   const adminHash = await bcrypt.hash('NENu@2812', 12);
   await query("DELETE FROM admins WHERE email = 'admin@arthx.market' AND username IS NULL");
+
+  const existingNenu = await query("SELECT id FROM admins WHERE LOWER(username) = 'nenu' LIMIT 1");
+  if (!existingNenu.rows[0]) {
+    const cntRes = await query('SELECT COUNT(*)::int AS cnt FROM admins');
+    if (cntRes.rows[0].cnt >= MAX_ADMINS) {
+      throw new Error(`Maximum admin limit reached. Only ${MAX_ADMINS} admins are allowed.`);
+    }
+  }
 
   const adminRes = await query(
     `INSERT INTO admins (name, username, email, password_hash, phone, department, role, status, token_version)

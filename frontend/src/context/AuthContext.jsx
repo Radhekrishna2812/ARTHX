@@ -68,11 +68,20 @@ export function AuthProvider({ children }) {
     loadAllSessions();
   }, [loadAllSessions]);
 
-  // Keep independent panel sessions synchronized across open tabs without colliding
+  // Keep independent panel sessions synchronized across open tabs without colliding.
+  // Admin tabs keep their own sessionStorage token so multiple admins (e.g., NENu & kartik)
+  // can remain signed in simultaneously without one login kicking out the other.
   useEffect(() => {
     const onStorage = (event) => {
       const changedRole = ROLES.find((r) => TOKEN_KEYS[r] === event.key);
       if (!changedRole) return;
+      if (changedRole === 'admin') {
+        try {
+          if (sessionStorage.getItem(TOKEN_KEYS.admin)) return;
+        } catch {
+          return;
+        }
+      }
       loadRoleSession(changedRole).then((account) => {
         setSessions((prev) => ({ ...prev, [changedRole]: account }));
       });

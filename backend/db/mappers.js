@@ -1,3 +1,4 @@
+export const MAX_ADMINS = 2;
 export const MAX_BROKERS = 15;
 
 export const BROKER_PERMISSIONS = [

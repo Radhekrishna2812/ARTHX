@@ -17,10 +17,21 @@ export function getRoleFromPath(pathname = typeof window !== 'undefined' ? windo
 export function getStoredToken(role) {
   try {
     const resolvedRole = role || getRoleFromPath();
+    if (resolvedRole === 'admin') {
+      const tabToken = sessionStorage.getItem(TOKEN_KEYS.admin);
+      if (tabToken) return tabToken;
+      const sharedToken = localStorage.getItem(TOKEN_KEYS.admin);
+      if (sharedToken) {
+        sessionStorage.setItem(TOKEN_KEYS.admin, sharedToken);
+        return sharedToken;
+      }
+      return null;
+    }
     if (resolvedRole && TOKEN_KEYS[resolvedRole]) {
       return localStorage.getItem(TOKEN_KEYS[resolvedRole]);
     }
     return (
+      sessionStorage.getItem(TOKEN_KEYS.admin) ||
       localStorage.getItem(TOKEN_KEYS.user) ||
       localStorage.getItem(TOKEN_KEYS.broker) ||
       localStorage.getItem(TOKEN_KEYS.admin) ||
@@ -50,6 +61,19 @@ export function clearLegacyToken() {
 export function setStoredToken(token, role = 'user') {
   try {
     const key = TOKEN_KEYS[role] || TOKEN_KEYS.user;
+    if (role === 'admin') {
+      if (token) {
+        sessionStorage.setItem(key, token);
+        localStorage.setItem(key, token);
+      } else {
+        const currentTabToken = sessionStorage.getItem(key);
+        sessionStorage.removeItem(key);
+        if (!currentTabToken || localStorage.getItem(key) === currentTabToken) {
+          localStorage.removeItem(key);
+        }
+      }
+      return;
+    }
     if (token) localStorage.setItem(key, token);
     else localStorage.removeItem(key);
   } catch {
