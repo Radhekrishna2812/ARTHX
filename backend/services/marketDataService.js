@@ -22,6 +22,7 @@ let syncInProgress = false;
 let syncTimer = null;
 let tickTimer = null;
 let tickInProgress = false;
+let plansInProgress = false;
 let cachedFluctuationSettings = null;
 let cachedFluctuationAt = 0;
 let cachedStockPlans = null;
@@ -94,28 +95,76 @@ export async function getStockFluctuationPlans({ forceRefresh = false } = {}) {
   return cachedStockPlans;
 }
 
-async function persistStockFluctuationPlans(plans) {
-  const existing = await query("SELECT platform_settings FROM market_configs WHERE key = 'default' LIMIT 1");
-  const currentPlatform =
-    existing.rows[0]?.platform_settings && typeof existing.rows[0].platform_settings === 'object'
-      ? { ...existing.rows[0].platform_settings }
-      : {};
-  currentPlatform.stockFluctuations = plans;
+export function setStockAnchorPrice(symbol, price) {
+  const sym = String(symbol || '').toUpperCase().trim();
+  const num = Number(price);
+  if (!sym || !Number.isFinite(num) || num <= 0) return;
+  anchorPrices.set(`stock:${sym}`, round2(num));
+}
 
-  if (existing.rows[0]) {
-    await query(
-      `UPDATE market_configs SET platform_settings = $1::jsonb, updated_at = NOW() WHERE key = 'default'`,
-      [JSON.stringify(currentPlatform)]
-    );
-  } else {
+export function clearStockAnchorPrice(symbol) {
+  const sym = String(symbol || '').toUpperCase().trim();
+  if (!sym) return;
+  anchorPrices.delete(`stock:${sym}`);
+}
+
+export function setIndexAnchorPrice(symbol, value) {
+  const sym = String(symbol || '').toUpperCase().trim();
+  const num = Number(value);
+  if (!sym || !Number.isFinite(num) || num <= 0) return;
+  anchorPrices.set(`index:${sym}`, round2(num));
+}
+
+export function clearIndexAnchorPrice(symbol) {
+  const sym = String(symbol || '').toUpperCase().trim();
+  if (!sym) return;
+  anchorPrices.delete(`index:${sym}`);
+}
+
+async function ensureMarketConfigRow() {
+  const existing = await query("SELECT id FROM market_configs WHERE key = 'default' LIMIT 1");
+  if (!existing.rows[0]) {
     await query(
       `INSERT INTO market_configs (key, market_status, active_data_mode, default_currency, platform_settings)
-       VALUES ('default', 'open', 'live', 'INR', $1::jsonb)`,
-      [JSON.stringify(currentPlatform)]
+       VALUES ('default', 'open', 'live', 'INR', '{}'::jsonb)
+       ON CONFLICT (key) DO NOTHING`
     );
   }
-  cachedStockPlans = { ...plans };
-  cachedStockPlansAt = Date.now();
+}
+
+async function setSingleStockFluctuationPlanRow(sym, plan) {
+  await ensureMarketConfigRow();
+  await query(
+    `UPDATE market_configs
+     SET platform_settings = jsonb_set(
+           jsonb_set(
+             COALESCE(platform_settings, '{}'::jsonb),
+             '{stockFluctuations}',
+             COALESCE(platform_settings->'stockFluctuations', '{}'::jsonb),
+             true
+           ),
+           ARRAY['stockFluctuations', $1],
+           $2::jsonb,
+           true
+         ),
+         updated_at = NOW()
+     WHERE key = 'default'`,
+    [sym, JSON.stringify(plan)]
+  );
+  cachedStockPlans = null;
+  cachedStockPlansAt = 0;
+}
+
+async function deleteSingleStockFluctuationPlanRow(sym) {
+  await query(
+    `UPDATE market_configs
+     SET platform_settings = COALESCE(platform_settings, '{}'::jsonb) #- ARRAY['stockFluctuations', $1],
+         updated_at = NOW()
+     WHERE key = 'default'`,
+    [sym]
+  );
+  cachedStockPlans = null;
+  cachedStockPlansAt = 0;
 }
 
 export async function setStockFluctuationPlan({
@@ -134,7 +183,6 @@ export async function setStockFluctuationPlan({
   const step = Math.max(1, Math.min(dur, Math.min(300, Math.round(Number(stepSeconds) || 5))));
   const now = Date.now();
 
-  const plans = { ...(await getStockFluctuationPlans({ forceRefresh: true })) };
   const plan = {
     symbol: sym,
     enabled: true,
@@ -151,10 +199,10 @@ export async function setStockFluctuationPlan({
     completedAt: null,
     updatedByName,
   };
-  plans[sym] = plan;
-  await persistStockFluctuationPlans(plans);
+  await setSingleStockFluctuationPlanRow(sym, plan);
   anchorPrices.set(`stock:${sym}`, tPrice);
 
+  const plans = await getStockFluctuationPlans({ forceRefresh: true });
   const settings = await getFluctuationSettings();
   rescheduleTickTimer(settings, plans);
   return plan;
@@ -162,11 +210,11 @@ export async function setStockFluctuationPlan({
 
 export async function clearStockFluctuationPlan(symbol) {
   const sym = String(symbol || '').toUpperCase().trim();
-  const plans = { ...(await getStockFluctuationPlans({ forceRefresh: true })) };
-  if (!plans[sym]) return { cleared: false };
-  delete plans[sym];
-  await persistStockFluctuationPlans(plans);
+  const existing = await getStockFluctuationPlans({ forceRefresh: true });
+  if (!existing[sym]) return { cleared: false };
+  await deleteSingleStockFluctuationPlanRow(sym);
 
+  const plans = await getStockFluctuationPlans({ forceRefresh: true });
   const settings = await getFluctuationSettings();
   rescheduleTickTimer(settings, plans);
   return { cleared: true, symbol: sym };
@@ -567,8 +615,8 @@ export async function syncMarketFromProvider({ includeHistory = false, skipCache
   syncInProgress = true;
   try {
     const [stocksRes, indicesRes, activePlans] = await Promise.all([
-      query("SELECT id, symbol, exchange, sparkline, week52_high, week52_low, volume FROM stocks WHERE listing_status = 'active' LIMIT 50"),
-      query("SELECT id, symbol, exchange, sparkline FROM market_indices WHERE status = 'active' LIMIT 20"),
+      query("SELECT id, symbol, exchange, sparkline, week52_high, week52_low, volume, data_source FROM stocks WHERE listing_status = 'active' LIMIT 50"),
+      query("SELECT id, symbol, exchange, sparkline, data_source FROM market_indices WHERE status = 'active' LIMIT 20"),
       getStockFluctuationPlans({ forceRefresh: true }),
     ]);
 
@@ -579,6 +627,10 @@ export async function syncMarketFromProvider({ includeHistory = false, skipCache
 
     await Promise.all(
       stocksRes.rows.map(async (stock) => {
+        // Respect admin/broker manual overrides — never overwrite manual prices from external feeds
+        if (stock.data_source === 'manual') {
+          return;
+        }
         const plan = activePlans?.[stock.symbol];
         if (plan?.enabled && (plan.status === 'running' || (plan.status === 'completed' && plan.holdTarget))) {
           return;
@@ -594,7 +646,6 @@ export async function syncMarketFromProvider({ includeHistory = false, skipCache
           return;
         }
         const q = res.data;
-        anchorPrices.set(`stock:${stock.symbol}`, q.price);
         const existingSpark = Array.isArray(stock.sparkline) ? stock.sparkline : [];
         const nextSpark = q.sparkline?.length ? q.sparkline : [...existingSpark.slice(-11), q.price];
         const w52High = Math.max(Number(stock.week52_high || 0), q.week52High || q.price);
@@ -603,18 +654,24 @@ export async function syncMarketFromProvider({ includeHistory = false, skipCache
             ? (includeHistory ? q.week52Low : Math.min(Number(stock.week52_low || q.week52Low), q.week52Low))
             : Number(stock.week52_low || q.price);
 
-        await query(
+        // Guard in SQL too so a concurrent manual edit made while Yahoo was in-flight is never overwritten
+        const updRes = await query(
           `UPDATE stocks SET current_price=$1, previous_close=$2, open_price=$3, day_high=$4, day_low=$5,
            week52_high=$6, week52_low=$7, change=$8, change_percent=$9,
            volume=CASE WHEN $10 > 0 THEN $10 ELSE volume END, sparkline=$11::jsonb,
            data_source=$12, last_price_updated_at=NOW(), updated_at=NOW()
-           WHERE id=$13`,
+           WHERE id=$13 AND data_source <> 'manual'
+           RETURNING id`,
           [
             q.price, q.previousClose, q.open, q.dayHigh, q.dayLow,
             round2(w52High), round2(w52Low), q.change, q.changePercent,
             q.volume, JSON.stringify(nextSpark), q.dataSource, stock.id,
           ]
         );
+        if (!updRes.rows[0]) {
+          return;
+        }
+        anchorPrices.set(`stock:${stock.symbol}`, q.price);
 
         if (includeHistory && q.bars?.length) {
           await upsertHistoryBars({
@@ -644,6 +701,9 @@ export async function syncMarketFromProvider({ includeHistory = false, skipCache
 
     await Promise.all(
       indicesRes.rows.map(async (idx) => {
+        if (idx.data_source === 'manual') {
+          return;
+        }
         const res = await fetchExternalQuote(idx.symbol, {
           exchange: idx.exchange,
           entityType: 'index',
@@ -655,20 +715,24 @@ export async function syncMarketFromProvider({ includeHistory = false, skipCache
           return;
         }
         const q = res.data;
-        anchorPrices.set(`index:${idx.symbol}`, q.price);
         const existingSpark = Array.isArray(idx.sparkline) ? idx.sparkline : [];
         const nextSpark = q.sparkline?.length ? q.sparkline : [...existingSpark.slice(-11), q.price];
 
-        await query(
+        const updRes = await query(
           `UPDATE market_indices SET value=$1, previous_close=$2, open=$3, day_high=$4, day_low=$5,
            change=$6, change_percent=$7, sparkline=$8::jsonb, data_source=$9,
            last_updated_at=NOW(), updated_at=NOW()
-           WHERE id=$10`,
+           WHERE id=$10 AND data_source <> 'manual'
+           RETURNING id`,
           [
             q.price, q.previousClose, q.open, q.dayHigh, q.dayLow,
             q.change, q.changePercent, JSON.stringify(nextSpark), q.dataSource, idx.id,
           ]
         );
+        if (!updRes.rows[0]) {
+          return;
+        }
+        anchorPrices.set(`index:${idx.symbol}`, q.price);
 
         if (includeHistory && q.bars?.length) {
           await upsertHistoryBars({
@@ -728,130 +792,234 @@ export async function syncMarketFromProvider({ includeHistory = false, skipCache
  * so prices fluctuate smoothly across all panels (Public, User, Broker, Admin, Trading)
  * while staying anchored near real exchange prices.
  */
-export async function processStockFluctuationPlans() {
-  const plans = await getStockFluctuationPlans({ forceRefresh: true });
-  const runningEntries = Object.values(plans).filter((p) => p?.enabled && p?.status === 'running');
-  if (!runningEntries.length) return { processed: 0 };
+export async function syncSingleStockFromProvider(stockId) {
+  const status = getProviderStatus();
+  if (!status.configured || !stockId) return { synced: false };
 
-  const now = Date.now();
-  const dayStart = new Date(Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate()));
-  let processed = 0;
-  let dirty = false;
-
-  const symbols = runningEntries.map((p) => p.symbol);
-  const stocksRes = await query(
-    `SELECT id, symbol, current_price, previous_close, open_price, day_high, day_low,
-            week52_high, week52_low, volume, sparkline
-     FROM stocks WHERE symbol = ANY($1::text[])`,
-    [symbols]
+  const sRes = await query(
+    "SELECT id, symbol, exchange, sparkline, week52_high, week52_low, volume, data_source FROM stocks WHERE id = $1 LIMIT 1",
+    [stockId]
   );
-  const bySymbol = new Map(stocksRes.rows.map((r) => [r.symbol, r]));
+  const stock = sRes.rows[0];
+  if (!stock || stock.data_source === 'manual') return { synced: false };
 
-  for (const plan of runningEntries) {
-    const s = bySymbol.get(plan.symbol);
-    if (!s) continue;
+  const res = await fetchExternalQuote(stock.symbol, {
+    exchange: stock.exchange,
+    entityType: 'stock',
+    includeHistory: false,
+    skipCache: true,
+  });
+  if (!res.ok || !res.data) return { synced: false, reason: res.reason };
 
-    const startedMs = new Date(plan.startedAt).getTime();
-    const endsMs = new Date(plan.endsAt).getTime();
-    const lastStepMs = new Date(plan.lastStepAt || plan.startedAt).getTime();
-    const stepMs = Math.max(1000, Number(plan.stepSeconds || 5) * 1000);
-    const isFinished = now >= endsMs;
+  const q = res.data;
+  const existingSpark = Array.isArray(stock.sparkline) ? stock.sparkline : [];
+  const nextSpark = q.sparkline?.length ? q.sparkline : [...existingSpark.slice(-11), q.price];
+  const w52High = Math.max(Number(stock.week52_high || 0), q.week52High || q.price);
+  const w52Low =
+    q.week52Low > 0
+      ? Math.min(Number(stock.week52_low || q.week52Low), q.week52Low)
+      : Number(stock.week52_low || q.price);
 
-    if (!isFinished && now - lastStepMs < stepMs - 150) {
-      continue;
-    }
+  const updRes = await query(
+    `UPDATE stocks SET current_price=$1, previous_close=$2, open_price=$3, day_high=$4, day_low=$5,
+     week52_high=$6, week52_low=$7, change=$8, change_percent=$9,
+     volume=CASE WHEN $10 > 0 THEN $10 ELSE volume END, sparkline=$11::jsonb,
+     data_source=$12, last_price_updated_at=NOW(), updated_at=NOW()
+     WHERE id=$13 AND data_source <> 'manual'
+     RETURNING *`,
+    [
+      q.price, q.previousClose, q.open, q.dayHigh, q.dayLow,
+      round2(w52High), round2(w52Low), q.change, q.changePercent,
+      q.volume, JSON.stringify(nextSpark), q.dataSource, stock.id,
+    ]
+  );
+  if (!updRes.rows[0]) return { synced: false };
 
-    const totalMs = Math.max(1000, endsMs - startedMs);
-    const progress = isFinished ? 1 : Math.min(1, Math.max(0, (now - startedMs) / totalMs));
-    const startPrice = Number(plan.startPrice);
-    const targetPrice = Number(plan.targetPrice);
-    const delta = targetPrice - startPrice;
-    const baseNext = startPrice + delta * progress;
+  anchorPrices.set(`stock:${stock.symbol}`, q.price);
+  const now = new Date();
+  const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  await query(
+    `INSERT INTO market_history (stock_id, symbol, entity_type, open, high, low, close, volume, data_source, date)
+     VALUES ($1,$2,'stock',$3,$4,$5,$6,$7,$8,$9)
+     ON CONFLICT (entity_type, symbol, date)
+     DO UPDATE SET open=$3, high=GREATEST(market_history.high,$4), low=LEAST(market_history.low,$5),
+     close=$6, volume=CASE WHEN $7 > 0 THEN $7 ELSE market_history.volume END,
+     data_source=$8, updated_at=NOW()`,
+    [stock.id, stock.symbol, q.open, q.dayHigh, q.dayLow, q.price, q.volume, q.dataSource, dayStart]
+  );
+  return { synced: true, row: updRes.rows[0], quote: q };
+}
 
-    let nextPrice;
-    if (isFinished) {
-      nextPrice = round2(targetPrice);
-    } else {
-      // Natural minor up-and-down oscillation while moving toward target price
-      const prevCurr = Number(s.current_price || baseNext);
-      const wave = Math.sin(progress * Math.PI * 6) * Math.max(0.05, Math.abs(delta) * 0.06);
-      const randomBounce = (Math.random() * 2 - 1) * Math.max(startPrice * 0.0022, Math.abs(delta) * 0.08);
-      const candidate = baseNext + wave + randomBounce;
-      // Avoid flat/identical repeat tick when price is moving
-      const adjusted = Math.abs(candidate - prevCurr) < 0.05
-        ? candidate + (Math.random() > 0.5 ? 0.12 : -0.12)
-        : candidate;
-      const padding = Math.max(startPrice * 0.003, Math.abs(delta) * 0.05);
-      const minBound = Math.max(0.01, Math.min(startPrice, targetPrice) - padding);
-      const maxBound = Math.max(startPrice, targetPrice) + padding;
-      nextPrice = round2(Math.min(maxBound, Math.max(minBound, adjusted)));
-    }
+export async function processStockFluctuationPlans() {
+  if (plansInProgress) return { processed: 0 };
+  plansInProgress = true;
+  try {
+    const plans = await getStockFluctuationPlans({ forceRefresh: true });
+    const runningEntries = Object.values(plans).filter((p) => p?.enabled && p?.status === 'running');
+    if (!runningEntries.length) return { processed: 0 };
 
-    const prevClose = Number(s.previous_close || startPrice || nextPrice);
-    const change = round2(nextPrice - prevClose);
-    const changePercent = prevClose > 0 ? round2((change / prevClose) * 100) : 0;
-    const openPrice = Number(s.open_price || prevClose || nextPrice);
-    const dayHigh = round2(Math.max(Number(s.day_high || nextPrice), nextPrice));
-    const dayLow = round2(
-      Number(s.day_low || 0) > 0 ? Math.min(Number(s.day_low), nextPrice) : nextPrice
+    const now = Date.now();
+    const dayStart = new Date(Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate()));
+    let processed = 0;
+
+    const symbols = runningEntries.map((p) => p.symbol);
+    const stocksRes = await query(
+      `SELECT id, symbol, current_price, previous_close, open_price, day_high, day_low,
+              week52_high, week52_low, volume, sparkline
+       FROM stocks WHERE symbol = ANY($1::text[])`,
+      [symbols]
     );
-    const w52High = round2(Math.max(Number(s.week52_high || nextPrice), nextPrice));
-    const w52Low = round2(
-      Number(s.week52_low || 0) > 0 ? Math.min(Number(s.week52_low), nextPrice) : nextPrice
-    );
-    const nextVol = Math.round(Number(s.volume || 0) + Math.random() * 5500);
-    const spark = Array.isArray(s.sparkline) ? [...s.sparkline.slice(-11), nextPrice] : [nextPrice];
-    const nextSource = isFinished ? 'manual' : 'simulated';
+    const bySymbol = new Map(stocksRes.rows.map((r) => [r.symbol, r]));
 
-    await query(
-      `UPDATE stocks SET current_price=$1, change=$2, change_percent=$3, day_high=$4, day_low=$5,
-       week52_high=$6, week52_low=$7, volume=$8, sparkline=$9::jsonb, data_source=$10,
-       last_price_updated_at=NOW(), updated_at=NOW()
-       WHERE id=$11`,
-      [nextPrice, change, changePercent, dayHigh, dayLow, w52High, w52Low, nextVol, JSON.stringify(spark), nextSource, s.id]
-    );
+    for (const plan of runningEntries) {
+      const s = bySymbol.get(plan.symbol);
+      if (!s) continue;
 
-    // Update the single daily candle for today instead of creating separate intraday candles
-    await query(
-      `INSERT INTO market_history (stock_id, symbol, entity_type, open, high, low, close, volume, data_source, date)
-       VALUES ($1,$2,'stock',$3,$4,$5,$6,$7,$8,$9)
-       ON CONFLICT (entity_type, symbol, date)
-       DO UPDATE SET high=GREATEST(market_history.high,$4), low=LEAST(market_history.low,$5),
-       close=$6, volume=$7, data_source=$8, updated_at=NOW()`,
-      [s.id, s.symbol, openPrice, dayHigh, dayLow, nextPrice, nextVol, nextSource, dayStart]
-    );
+      const startedMs = new Date(plan.startedAt).getTime();
+      const endsMs = new Date(plan.endsAt).getTime();
+      const lastStepMs = new Date(plan.lastStepAt || plan.startedAt).getTime();
+      const stepMs = Math.max(1000, Number(plan.stepSeconds || 5) * 1000);
+      const isFinished = now >= endsMs;
 
-    anchorPrices.set(`stock:${s.symbol}`, nextPrice);
-    const updatedPlan = { ...plan, lastStepAt: new Date(now).toISOString() };
-    if (isFinished) {
-      updatedPlan.status = 'completed';
-      updatedPlan.completedAt = new Date(now).toISOString();
-      if (!updatedPlan.holdTarget) {
-        delete plans[s.symbol];
-      } else {
-        plans[s.symbol] = updatedPlan;
+      if (!isFinished && now - lastStepMs < stepMs - 150) {
+        continue;
       }
-      await query(
-        `INSERT INTO stock_prices (stock_id, symbol, price, previous_close, change, change_percent, volume, open, high, low, data_source, notes, recorded_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'manual',$11,NOW())`,
-        [
-          s.id, s.symbol, nextPrice, prevClose, change, changePercent, nextVol,
-          openPrice, dayHigh, dayLow,
-          `Auto fluctuation reached target ${nextPrice} (from ${startPrice} over ${plan.durationSeconds}s)`,
-        ]
+
+      const totalMs = Math.max(1000, endsMs - startedMs);
+      const progress = isFinished ? 1 : Math.min(1, Math.max(0, (now - startedMs) / totalMs));
+      const startPrice = Number(plan.startPrice);
+      const targetPrice = Number(plan.targetPrice);
+      const delta = targetPrice - startPrice;
+      const baseNext = startPrice + delta * progress;
+
+      let nextPrice;
+      if (isFinished || Math.abs(delta) < 0.005) {
+        nextPrice = round2(targetPrice);
+      } else {
+        // Natural minor up-and-down oscillation while moving toward target price
+        const prevCurr = Number(s.current_price || baseNext);
+        const wave = Math.sin(progress * Math.PI * 6) * Math.max(0.05, Math.abs(delta) * 0.06);
+        const randomBounce = (Math.random() * 2 - 1) * Math.max(startPrice * 0.0022, Math.abs(delta) * 0.08);
+        const candidate = baseNext + wave + randomBounce;
+        // Avoid flat/identical repeat tick when price is moving
+        const adjusted = Math.abs(candidate - prevCurr) < 0.05
+          ? candidate + (Math.random() > 0.5 ? 0.12 : -0.12)
+          : candidate;
+        const padding = Math.max(startPrice * 0.003, Math.abs(delta) * 0.05);
+        const minBound = Math.max(0.01, Math.min(startPrice, targetPrice) - padding);
+        const maxBound = Math.max(startPrice, targetPrice) + padding;
+        nextPrice = round2(Math.min(maxBound, Math.max(minBound, adjusted)));
+      }
+
+      const updatedPlan = { ...plan, lastStepAt: new Date(now).toISOString() };
+      if (isFinished) {
+        updatedPlan.status = 'completed';
+        updatedPlan.completedAt = new Date(now).toISOString();
+        // Atomically claim completion so concurrent requests/serverless instances never emit duplicate rows
+        const claimRes = updatedPlan.holdTarget
+          ? await query(
+              `UPDATE market_configs
+               SET platform_settings = jsonb_set(
+                     COALESCE(platform_settings, '{}'::jsonb),
+                     ARRAY['stockFluctuations', $1],
+                     $2::jsonb,
+                     true
+                   ),
+                   updated_at = NOW()
+               WHERE key = 'default'
+                 AND platform_settings->'stockFluctuations'->$1->>'status' = 'running'
+                 AND platform_settings->'stockFluctuations'->$1->>'startedAt' = $3
+               RETURNING id`,
+              [s.symbol, JSON.stringify(updatedPlan), plan.startedAt]
+            )
+          : await query(
+              `UPDATE market_configs
+               SET platform_settings = COALESCE(platform_settings, '{}'::jsonb) #- ARRAY['stockFluctuations', $1],
+                   updated_at = NOW()
+               WHERE key = 'default'
+                 AND platform_settings->'stockFluctuations'->$1->>'status' = 'running'
+                 AND platform_settings->'stockFluctuations'->$1->>'startedAt' = $2
+               RETURNING id`,
+              [s.symbol, plan.startedAt]
+            );
+        if (!claimRes.rows[0]) {
+          continue;
+        }
+        cachedStockPlans = null;
+        cachedStockPlansAt = 0;
+      } else {
+        await query(
+          `UPDATE market_configs
+           SET platform_settings = jsonb_set(
+                 COALESCE(platform_settings, '{}'::jsonb),
+                 ARRAY['stockFluctuations', $1],
+                 $2::jsonb,
+                 true
+               ),
+               updated_at = NOW()
+           WHERE key = 'default'
+             AND platform_settings->'stockFluctuations'->$1->>'status' = 'running'
+             AND platform_settings->'stockFluctuations'->$1->>'startedAt' = $3`,
+          [s.symbol, JSON.stringify(updatedPlan), plan.startedAt]
+        );
+        cachedStockPlans = null;
+        cachedStockPlansAt = 0;
+      }
+
+      const prevClose = Number(s.previous_close || startPrice || nextPrice);
+      const change = round2(nextPrice - prevClose);
+      const changePercent = prevClose > 0 ? round2((change / prevClose) * 100) : 0;
+      const openPrice = Number(s.open_price || prevClose || nextPrice);
+      const dayHigh = round2(Math.max(Number(s.day_high || nextPrice), nextPrice));
+      const dayLow = round2(
+        Number(s.day_low || 0) > 0 ? Math.min(Number(s.day_low), nextPrice) : nextPrice
       );
-    } else {
-      plans[s.symbol] = updatedPlan;
+      const w52High = round2(Math.max(Number(s.week52_high || nextPrice), nextPrice));
+      const w52Low = round2(
+        Number(s.week52_low || 0) > 0 ? Math.min(Number(s.week52_low), nextPrice) : nextPrice
+      );
+      const nextVol = Math.round(Number(s.volume || 0) + Math.random() * 5500);
+      const spark = Array.isArray(s.sparkline) ? [...s.sparkline.slice(-11), nextPrice] : [nextPrice];
+      const nextSource = isFinished ? 'manual' : 'simulated';
+
+      await query(
+        `UPDATE stocks SET current_price=$1, change=$2, change_percent=$3, day_high=$4, day_low=$5,
+         week52_high=$6, week52_low=$7, volume=$8, sparkline=$9::jsonb, data_source=$10,
+         last_price_updated_at=NOW(), updated_at=NOW()
+         WHERE id=$11`,
+        [nextPrice, change, changePercent, dayHigh, dayLow, w52High, w52Low, nextVol, JSON.stringify(spark), nextSource, s.id]
+      );
+
+      // Update the single daily candle for today instead of creating separate intraday candles
+      await query(
+        `INSERT INTO market_history (stock_id, symbol, entity_type, open, high, low, close, volume, data_source, date)
+         VALUES ($1,$2,'stock',$3,$4,$5,$6,$7,$8,$9)
+         ON CONFLICT (entity_type, symbol, date)
+         DO UPDATE SET high=GREATEST(market_history.high,$4), low=LEAST(market_history.low,$5),
+         close=$6, volume=$7, data_source=$8, updated_at=NOW()`,
+        [s.id, s.symbol, openPrice, dayHigh, dayLow, nextPrice, nextVol, nextSource, dayStart]
+      );
+
+      anchorPrices.set(`stock:${s.symbol}`, nextPrice);
+      if (isFinished) {
+        await query(
+          `INSERT INTO stock_prices (stock_id, symbol, price, previous_close, change, change_percent, volume, open, high, low, data_source, notes, recorded_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'manual',$11,NOW())`,
+          [
+            s.id, s.symbol, nextPrice, prevClose, change, changePercent, nextVol,
+            openPrice, dayHigh, dayLow,
+            `Auto fluctuation reached target ${nextPrice} (from ${startPrice} over ${plan.durationSeconds}s)`,
+          ]
+        );
+      }
+
+      processed += 1;
     }
 
-    dirty = true;
-    processed += 1;
+    return { processed };
+  } finally {
+    plansInProgress = false;
   }
-
-  if (dirty) {
-    await persistStockFluctuationPlans(plans);
-  }
-  return { processed };
 }
 
 export async function runLivePriceTick() {
@@ -928,12 +1096,14 @@ export async function runLivePriceTick() {
         const nextVol = Math.round(Number(s.volume || 0) + Math.random() * 4500);
         const spark = Array.isArray(s.sparkline) ? [...s.sparkline.slice(-11), nextPrice] : [nextPrice];
 
-        await query(
+        const tickUpd = await query(
           `UPDATE stocks SET current_price=$1, change=$2, change_percent=$3, day_high=$4, day_low=$5,
            volume=$6, sparkline=$7::jsonb, last_price_updated_at=NOW(), updated_at=NOW()
-           WHERE id=$8`,
+           WHERE id=$8 AND data_source <> 'manual'
+           RETURNING id`,
           [nextPrice, change, changePercent, dayHigh, dayLow, nextVol, JSON.stringify(spark), s.id]
         );
+        if (!tickUpd.rows[0]) return;
 
         await query(
           `INSERT INTO market_history (stock_id, symbol, entity_type, open, high, low, close, volume, data_source, date)
@@ -969,12 +1139,14 @@ export async function runLivePriceTick() {
         );
         const spark = Array.isArray(idx.sparkline) ? [...idx.sparkline.slice(-11), nextVal] : [nextVal];
 
-        await query(
+        const tickIdxUpd = await query(
           `UPDATE market_indices SET value=$1, change=$2, change_percent=$3, day_high=$4, day_low=$5,
            sparkline=$6::jsonb, last_updated_at=NOW(), updated_at=NOW()
-           WHERE id=$7`,
+           WHERE id=$7 AND data_source <> 'manual'
+           RETURNING id`,
           [nextVal, change, changePercent, dayHigh, dayLow, JSON.stringify(spark), idx.id]
         );
+        if (!tickIdxUpd.rows[0]) return;
 
         await query(
           `INSERT INTO market_history (index_id, symbol, entity_type, open, high, low, close, volume, data_source, date)

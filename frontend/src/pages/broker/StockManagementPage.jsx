@@ -56,6 +56,7 @@ export default function StockManagementPage() {
   const [inlineEditId, setInlineEditId] = useState(null);
   const [inlinePrice, setInlinePrice] = useState('');
   const [inlineSaving, setInlineSaving] = useState(false);
+  const [resumingId, setResumingId] = useState(null);
 
   const load = async ({ silent = false } = {}) => {
     if (!silent) {
@@ -150,9 +151,35 @@ export default function StockManagementPage() {
     try {
       const res = await apiRequest(`/stocks/${editing._id}/fluctuation`, { method: 'DELETE' });
       setFluctuation(EMPTY_FLUCTUATION);
-      setEditing((prev) => (prev ? { ...prev, fluctuationPlan: null } : prev));
+      setEditing((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...(res.data || {}),
+              dataSource: res.data?.dataSource || 'live',
+              fluctuationPlan: null,
+            }
+          : prev
+      );
+      if (res.data) {
+        setForm((prev) => ({
+          ...prev,
+          currentPrice: res.data.currentPrice ?? prev.currentPrice,
+          previousClose: res.data.previousClose ?? prev.previousClose,
+          dataSource: res.data.dataSource || 'live',
+        }));
+      }
       setStocks((prev) =>
-        prev.map((s) => (s._id === editing._id ? { ...s, fluctuationPlan: null } : s))
+        prev.map((s) =>
+          s._id === editing._id
+            ? {
+                ...s,
+                ...(res.data || {}),
+                dataSource: res.data?.dataSource || 'live',
+                fluctuationPlan: null,
+              }
+            : s
+        )
       );
       notifyStockDataChanged({ stockId: editing._id, symbol: editing.symbol });
       toast.success(res.message);
@@ -193,7 +220,10 @@ export default function StockManagementPage() {
           method: 'PUT',
           body: JSON.stringify(payload),
         });
-        let updatedPlan = editing.fluctuationPlan || null;
+        const existingPlan = editing.fluctuationPlan?.enabled ? editing.fluctuationPlan : null;
+        let updatedPlan = res.data?.fluctuationPlan ?? null;
+        let toastMsg = res.message;
+
         if (fluctuation.enabled) {
           const tPrice = Number(fluctuation.targetPrice);
           const durSec = Number(fluctuation.durationSeconds);
@@ -208,21 +238,35 @@ export default function StockManagementPage() {
             setSaving(false);
             return;
           }
-          const planRes = await apiRequest(`/stocks/${editing._id}/fluctuation`, {
-            method: 'PUT',
-            body: JSON.stringify({
-              startPrice: payload.currentPrice > 0 ? payload.currentPrice : Number(editing.currentPrice || 0),
-              targetPrice: tPrice,
-              durationSeconds: durSec,
-              stepSeconds: Math.max(1, Math.min(durSec, stepSec)),
-              holdTarget: Boolean(fluctuation.holdTarget),
-            }),
-          });
-          updatedPlan = planRes.data || null;
-          toast.success(planRes.message);
-        } else {
-          toast.success(res.message);
+          const planChanged =
+            !existingPlan ||
+            Number(existingPlan.targetPrice) !== tPrice ||
+            Number(existingPlan.durationSeconds) !== durSec ||
+            Number(existingPlan.stepSeconds) !== Math.max(1, Math.min(durSec, stepSec)) ||
+            Boolean(existingPlan.holdTarget !== false) !== Boolean(fluctuation.holdTarget) ||
+            (existingPlan.status === 'running' && Math.abs(Number(payload.currentPrice) - Number(editing.currentPrice)) > 0.001);
+
+          // Avoid re-scheduling an unchanged completed/flat plan when saving other stock fields
+          if (planChanged) {
+            const planRes = await apiRequest(`/stocks/${editing._id}/fluctuation`, {
+              method: 'PUT',
+              body: JSON.stringify({
+                startPrice: payload.currentPrice > 0 ? payload.currentPrice : Number(editing.currentPrice || 0),
+                targetPrice: tPrice,
+                durationSeconds: durSec,
+                stepSeconds: Math.max(1, Math.min(durSec, stepSec)),
+                holdTarget: Boolean(fluctuation.holdTarget),
+              }),
+            });
+            updatedPlan = planRes.data || null;
+            toastMsg = planRes.message;
+          }
+        } else if (existingPlan && updatedPlan) {
+          await apiRequest(`/stocks/${editing._id}/fluctuation`, { method: 'DELETE' });
+          updatedPlan = null;
         }
+
+        toast.success(toastMsg);
         if (res.data) {
           setStocks((prev) =>
             prev.map((s) => (s._id === editing._id ? { ...s, ...res.data, fluctuationPlan: updatedPlan } : s))
@@ -264,20 +308,40 @@ export default function StockManagementPage() {
     }
     setInlineSaving(true);
     try {
+      const roundedPrice = Number(nextPrice.toFixed(2));
       const res = await apiRequest(`/stocks/${stock._id}`, {
         method: 'PUT',
-        body: JSON.stringify({ currentPrice: Number(nextPrice.toFixed(2)) }),
+        body: JSON.stringify({ currentPrice: roundedPrice, dataSource: 'manual' }),
       });
       if (res.data) {
         setStocks((prev) => prev.map((s) => (s._id === stock._id ? { ...s, ...res.data } : s)));
       }
-      notifyStockDataChanged({ stockId: stock._id, symbol: stock.symbol, price: Number(nextPrice.toFixed(2)) });
+      notifyStockDataChanged({ stockId: stock._id, symbol: stock.symbol, price: roundedPrice });
       toast.success(res.message);
       cancelInlinePriceEdit();
     } catch (err) {
       toast.error(err.message);
     } finally {
       setInlineSaving(false);
+    }
+  };
+
+  const handleResumeLive = async (stock) => {
+    setResumingId(stock._id);
+    try {
+      const res = await apiRequest(`/stocks/${stock._id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ dataSource: 'live' }),
+      });
+      if (res.data) {
+        setStocks((prev) => prev.map((s) => (s._id === stock._id ? { ...s, ...res.data } : s)));
+      }
+      notifyStockDataChanged({ stockId: stock._id, symbol: stock.symbol });
+      toast.success(res.message);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setResumingId(null);
     }
   };
 
@@ -449,7 +513,21 @@ export default function StockManagementPage() {
                         {s.listingStatus}
                       </span>
                     </td>
-                    <td className="px-4 py-3.5 text-center"><DataSourceBadge source={s.dataSource} /></td>
+                    <td className="px-4 py-3.5 text-center">
+                      {s.dataSource === 'manual' || s.fluctuationPlan?.enabled ? (
+                        <button
+                          type="button"
+                          disabled={resumingId === s._id}
+                          onClick={() => handleResumeLive(s)}
+                          className="inline-flex items-center justify-center rounded-full transition-opacity hover:opacity-80 disabled:opacity-50"
+                          title="Price locked — click to resume Live feed"
+                        >
+                          <DataSourceBadge source={s.dataSource} />
+                        </button>
+                      ) : (
+                        <DataSourceBadge source={s.dataSource} />
+                      )}
+                    </td>
                     <td className="px-5 py-3.5 text-right whitespace-nowrap">
                       <button onClick={() => openEdit(s)} className="p-2 rounded-lg text-[var(--text-muted)] hover:text-[#16C784] hover:bg-[#16C784]/10" title="Edit stock">
                         <Pencil className="w-4 h-4" />
@@ -506,12 +584,44 @@ export default function StockManagementPage() {
             </div>
             <div>
               <label className="arthx-label">Current Price</label>
-              <input type="number" step="0.01" required value={form.currentPrice} onChange={(e) => setForm({ ...form, currentPrice: e.target.value })} className="arthx-input" />
+              <input
+                type="number"
+                step="0.01"
+                required
+                value={form.currentPrice}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setForm((prev) => ({
+                    ...prev,
+                    currentPrice: next,
+                    dataSource: editing && prev.dataSource !== 'manual' ? 'manual' : prev.dataSource,
+                  }));
+                }}
+                className="arthx-input"
+              />
             </div>
             <div>
               <label className="arthx-label">Previous Close</label>
-              <input type="number" step="0.01" value={form.previousClose} onChange={(e) => setForm({ ...form, previousClose: e.target.value })} className="arthx-input" />
+              <input
+                type="number"
+                step="0.01"
+                value={form.previousClose}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setForm((prev) => ({
+                    ...prev,
+                    previousClose: next,
+                    dataSource: editing && prev.dataSource !== 'manual' ? 'manual' : prev.dataSource,
+                  }));
+                }}
+                className="arthx-input"
+              />
             </div>
+            {editing && form.dataSource === 'manual' && (
+              <div className="sm:col-span-2 rounded-xl border border-slate-500/30 bg-slate-500/10 px-4 py-2 text-[11px] text-[var(--text-muted)]">
+                Locked as <strong className="text-[var(--text)]">MANUAL</strong> so live feed sync and auto-ticks won’t overwrite your price. Switch Data Source to <strong className="text-[#16C784]">Live Feed</strong> (or click the MANUAL badge in the table) to resume live market prices.
+              </div>
+            )}
             {hasPricePreview && (
               <div className="sm:col-span-2 rounded-xl border border-[var(--border)] bg-[var(--surface-elevated)]/60 px-4 py-2.5 flex items-center justify-between text-xs tabular-nums">
                 <span className="text-[var(--text-muted)] font-semibold">Live Price Gain / Loss Preview</span>

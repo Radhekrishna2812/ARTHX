@@ -6,6 +6,9 @@ import {
   setStockFluctuationPlan,
   clearStockFluctuationPlan,
   processStockFluctuationPlans,
+  setStockAnchorPrice,
+  clearStockAnchorPrice,
+  syncSingleStockFromProvider,
 } from '../services/marketDataService.js';
 import { asyncHandler, ApiError } from '../middleware/errorHandler.js';
 import { validateStockPayload } from '../validators/marketValidators.js';
@@ -243,7 +246,13 @@ export const updateStock = asyncHandler(async (req, res) => {
   const spark = Array.isArray(s.sparkline) ? s.sparkline : [];
   const nextSpark = priceChanged ? [...spark.slice(-11), currentPrice] : spark;
   const nextVolume = data.volume ?? s.volume;
-  const nextSource = data.dataSource ?? s.data_source;
+  const explicitlyChangedSource = data.dataSource !== undefined && data.dataSource !== s.data_source;
+  const resumingLiveFeed = !priceChanged && !prevCloseChanged && explicitlyChangedSource && data.dataSource !== 'manual';
+  // Lock manually edited prices as 'manual' so live sync / random ticks cannot overwrite them
+  const nextSource =
+    priceChanged || prevCloseChanged
+      ? (data.dataSource === 'manual' || !explicitlyChangedSource ? 'manual' : data.dataSource)
+      : (data.dataSource ?? s.data_source);
   const now = new Date();
 
   const r = await query(
@@ -251,8 +260,9 @@ export const updateStock = asyncHandler(async (req, res) => {
      listing_status=$7, current_price=$8, previous_close=$9, open_price=$10, day_high=$11, day_low=$12,
      week52_high=$13, week52_low=$14, change=$15, change_percent=$16, volume=$17, market_cap=$18,
      pe_ratio=$19, dividend_yield=$20, sparkline=$21::jsonb, data_source=$22, is_featured=$23,
-     last_price_updated_at=NOW(), updated_by=$24, updated_at=NOW()
-     WHERE id=$25 RETURNING *`,
+     last_price_updated_at=CASE WHEN $24::boolean THEN NOW() ELSE last_price_updated_at END,
+     updated_by=$25, updated_at=NOW()
+     WHERE id=$26 RETURNING *`,
     [
       data.companyId ?? s.company_id,
       data.symbol ?? s.symbol,
@@ -277,14 +287,27 @@ export const updateStock = asyncHandler(async (req, res) => {
       JSON.stringify(nextSpark),
       nextSource,
       typeof data.isFeatured === 'boolean' ? data.isFeatured : s.is_featured,
+      priceChanged || prevCloseChanged,
       actorBrokerId,
       s.id,
     ]
   );
 
-  const stock = mapStock(r.rows[0]);
+  let stock = mapStock(r.rows[0]);
+  let planCleared = false;
 
   if (priceChanged || prevCloseChanged) {
+    // Keep anchor synced and clear any stale auto-fluctuation plan when admin edits price manually
+    if (nextSource === 'manual') {
+      setStockAnchorPrice(stock.symbol, currentPrice);
+      const cleared = await clearStockFluctuationPlan(stock.symbol).catch(() => ({ cleared: false }));
+      planCleared = Boolean(cleared?.cleared);
+    } else if (explicitlyChangedSource) {
+      clearStockAnchorPrice(stock.symbol);
+      const cleared = await clearStockFluctuationPlan(stock.symbol).catch(() => ({ cleared: false }));
+      planCleared = Boolean(cleared?.cleared);
+    }
+
     const actorLabel = req.user?.role === 'admin' ? 'Admin' : 'Broker';
     await query(
       `INSERT INTO stock_prices (stock_id, symbol, price, previous_close, change, change_percent, volume, open, high, low, data_source, notes, recorded_at, recorded_by)
@@ -306,7 +329,23 @@ export const updateStock = asyncHandler(async (req, res) => {
        close=$6, volume=$7, data_source=$8, updated_at=NOW()`,
       [stock.id, stock.symbol, baseOpen, Math.max(dayHigh, currentPrice), Math.min(dayLow || currentPrice, currentPrice), currentPrice, nextVolume, nextSource, dayStart]
     );
+  } else if (resumingLiveFeed) {
+    clearStockAnchorPrice(stock.symbol);
+    const cleared = await clearStockFluctuationPlan(stock.symbol).catch(() => ({ cleared: false }));
+    planCleared = Boolean(cleared?.cleared);
+    if (data.dataSource === 'live') {
+      const liveRes = await syncSingleStockFromProvider(stock.id).catch(() => ({ synced: false }));
+      if (liveRes?.synced && liveRes.row) {
+        stock = mapStock(liveRes.row);
+      }
+    }
   }
+
+  const activePlans = planCleared ? null : await getStockFluctuationPlans().catch(() => null);
+  stock = {
+    ...stock,
+    fluctuationPlan: planCleared ? null : (activePlans?.[stock.symbol] || null),
+  };
 
   await logBrokerActivity({
     broker: req.user,
@@ -314,14 +353,18 @@ export const updateStock = asyncHandler(async (req, res) => {
     entityType: 'stock',
     entityId: stock.id,
     description: priceChanged || prevCloseChanged
-      ? `Updated stock ${stock.symbol} price to ${stock.currentPrice} (prev ${stock.previousClose}, ${changePercent >= 0 ? '+' : ''}${changePercent}%).`
+      ? `Updated stock ${stock.symbol} price to ${stock.currentPrice} (prev ${stock.previousClose}, ${changePercent >= 0 ? '+' : ''}${changePercent}%, source: ${stock.dataSource}).`
+      : resumingLiveFeed
+      ? `Resumed ${stock.dataSource} feed for stock ${stock.symbol} (${stock.currentPrice}).`
       : `Updated stock ${stock.symbol} (${stock.name}).`,
   });
 
   res.json({
     success: true,
     message: priceChanged || prevCloseChanged
-      ? `${stock.symbol} updated to ${stock.currentPrice} (${changePercent >= 0 ? '+' : ''}${changePercent}%).`
+      ? `${stock.symbol} updated to ${stock.currentPrice} (${changePercent >= 0 ? '+' : ''}${changePercent}%)${nextSource === 'manual' ? ' · locked as Manual' : ''}.`
+      : resumingLiveFeed
+      ? `${stock.symbol} switched back to ${stock.dataSource.toUpperCase()} feed.`
       : 'Stock listing updated successfully.',
     data: stock,
   });
@@ -413,10 +456,12 @@ export const clearStockFluctuation = asyncHandler(async (req, res) => {
   const s = existing.rows[0];
 
   await clearStockFluctuationPlan(s.symbol);
+  clearStockAnchorPrice(s.symbol);
   await query(
     `UPDATE stocks SET data_source = 'live', updated_at = NOW() WHERE id = $1 AND data_source IN ('simulated', 'manual')`,
     [s.id]
   ).catch(() => {});
+  const liveRes = await syncSingleStockFromProvider(s.id).catch(() => ({ synced: false }));
 
   await logBrokerActivity({
     broker: req.user,
@@ -429,5 +474,6 @@ export const clearStockFluctuation = asyncHandler(async (req, res) => {
   res.json({
     success: true,
     message: `${s.symbol} auto-fluctuation stopped. Live feed resumed.`,
+    ...(liveRes?.synced && liveRes.row ? { data: { ...mapStock(liveRes.row), fluctuationPlan: null } } : {}),
   });
 });

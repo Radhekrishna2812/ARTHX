@@ -1,6 +1,11 @@
 import { query } from '../config/db.js';
 import { mapStock, mapStockPrice } from '../db/mappers.js';
 import { logBrokerActivity, getBrokerActorId } from '../services/activityLogger.js';
+import {
+  setStockAnchorPrice,
+  clearStockAnchorPrice,
+  clearStockFluctuationPlan,
+} from '../services/marketDataService.js';
 import { asyncHandler, ApiError } from '../middleware/errorHandler.js';
 import { validatePricePayload } from '../validators/marketValidators.js';
 import { getPagination } from '../utils/sanitize.js';
@@ -90,6 +95,13 @@ export const addPrice = asyncHandler(async (req, res) => {
     [s.id, s.symbol, data.open, nextHigh, nextLow, data.price, data.volume, data.dataSource, dayStart]
   );
 
+  if (data.dataSource === 'manual') {
+    setStockAnchorPrice(s.symbol, data.price);
+    await clearStockFluctuationPlan(s.symbol).catch(() => {});
+  } else if (data.dataSource === 'live') {
+    clearStockAnchorPrice(s.symbol);
+  }
+
   await logBrokerActivity({
     broker: req.user,
     action: 'CREATE',
@@ -158,6 +170,12 @@ export const updatePrice = asyncHandler(async (req, res) => {
         ]
       );
       syncedStock = mapStock(uRes.rows[0]);
+      if (dataSource === 'manual') {
+        setStockAnchorPrice(s.symbol, price);
+        await clearStockFluctuationPlan(s.symbol).catch(() => {});
+      } else if (dataSource === 'live') {
+        clearStockAnchorPrice(s.symbol);
+      }
 
       const recordDate = rec.recorded_at ? new Date(rec.recorded_at) : new Date();
       const dayStart = new Date(Date.UTC(recordDate.getUTCFullYear(), recordDate.getUTCMonth(), recordDate.getUTCDate()));

@@ -1,6 +1,7 @@
 import { query } from '../config/db.js';
 import { mapIndex, mapHistory } from '../db/mappers.js';
 import { logBrokerActivity, getBrokerActorId } from '../services/activityLogger.js';
+import { setIndexAnchorPrice, clearIndexAnchorPrice } from '../services/marketDataService.js';
 import { asyncHandler, ApiError } from '../middleware/errorHandler.js';
 import { validateIndexPayload } from '../validators/marketValidators.js';
 import { isValidUuid } from '../utils/sanitize.js';
@@ -76,6 +77,13 @@ export const updateIndex = asyncHandler(async (req, res) => {
 
   const val = data.value ?? i.value;
   const prev = data.previousClose ?? i.previous_close ?? val;
+  const valueChanged = data.value !== undefined && Number(val) !== Number(i.value);
+  const prevChanged = data.previousClose !== undefined && Number(prev) !== Number(i.previous_close);
+  const explicitlyChangedSource = data.dataSource !== undefined && data.dataSource !== i.data_source;
+  const nextSource =
+    valueChanged || prevChanged
+      ? (data.dataSource === 'manual' || !explicitlyChangedSource ? 'manual' : data.dataSource)
+      : (data.dataSource ?? i.data_source);
   const change = Number((val - prev).toFixed(2));
   const changePercent = prev > 0 ? Number(((change / prev) * 100).toFixed(2)) : 0;
   const spark = [...(Array.isArray(i.sparkline) ? i.sparkline : []).slice(-11), val];
@@ -88,11 +96,16 @@ export const updateIndex = asyncHandler(async (req, res) => {
       data.name ?? i.name, data.symbol ?? i.symbol, data.exchange ?? i.exchange, data.category ?? i.category,
       val, prev, data.open ?? i.open, data.dayHigh ?? i.day_high, data.dayLow ?? i.day_low,
       change, changePercent, data.description ?? i.description, JSON.stringify(spark),
-      data.dataSource ?? i.data_source, data.status ?? i.status, getBrokerActorId(req.user), i.id,
+      nextSource, data.status ?? i.status, getBrokerActorId(req.user), i.id,
     ]
   );
 
   const index = mapIndex(r.rows[0]);
+  if (nextSource === 'manual' && (valueChanged || prevChanged)) {
+    setIndexAnchorPrice(index.symbol, val);
+  } else if (explicitlyChangedSource && nextSource === 'live') {
+    clearIndexAnchorPrice(index.symbol);
+  }
   await logBrokerActivity({
     broker: req.user,
     action: 'UPDATE',
