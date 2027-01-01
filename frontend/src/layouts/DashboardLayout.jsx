@@ -73,7 +73,7 @@ const ADMIN_NAV = [
   { to: '/admin/brokers', label: 'Broker & Assignments', icon: Shield },
   { to: '/admin/stocks', label: 'Stock Management', icon: LineChart },
   { to: '/admin/schedule', label: 'Trading Schedule', icon: Clock },
-  { to: '/admin/transactions', label: 'Transactions', icon: ArrowLeftRight },
+  { to: '/admin/transactions', label: 'Transactions & P&L', icon: ArrowLeftRight },
   { to: '/admin/audit-logs', label: 'Security & Audit Logs', icon: ScrollText },
   { to: '/admin/settings', label: 'Settings', icon: Settings },
 ];

@@ -11,6 +11,334 @@ import { asyncHandler, ApiError } from '../middleware/errorHandler.js';
 import { isValidUuid, sanitizeEmail, sanitizeString } from '../utils/sanitize.js';
 import { validateEmail } from '../validators/authValidators.js';
 import { computeUserPnl, computeMultiUserTxPnl, computeUsersPnlSummaryMap } from '../utils/pnlCalculator.js';
+import { buildPnlCsv, buildPnlWorkbookBuffer } from '../utils/pnlExport.js';
+
+const round2 = (value) => Number((Number(value) || 0).toFixed(2));
+
+async function buildAdminPnlReport(rawFilters = {}) {
+  const where = [];
+  const params = [];
+
+  const userId = rawFilters.userId && isValidUuid(String(rawFilters.userId)) ? String(rawFilters.userId) : '';
+  const brokerId = rawFilters.brokerId && isValidUuid(String(rawFilters.brokerId)) ? String(rawFilters.brokerId) : '';
+  const type = rawFilters.type === 'BUY' || rawFilters.type === 'SELL' ? rawFilters.type : '';
+  const stockFilter = rawFilters.stock ? sanitizeString(String(rawFilters.stock), 40) : '';
+  const fromStr = rawFilters.from ? String(rawFilters.from).trim() : '';
+  const toStr = rawFilters.to ? String(rawFilters.to).trim() : '';
+
+  if (userId) { params.push(userId); where.push(`t.user_id = $${params.length}`); }
+  if (brokerId) { params.push(brokerId); where.push(`t.broker_id = $${params.length}`); }
+  if (type) { params.push(type); where.push(`t.type = $${params.length}`); }
+  if (stockFilter) {
+    params.push(`%${stockFilter}%`);
+    where.push(`(t.stock_symbol ILIKE $${params.length} OR t.stock_name ILIKE $${params.length})`);
+  }
+  if (fromStr) {
+    const start = new Date(fromStr);
+    if (!Number.isNaN(start.getTime())) {
+      params.push(start);
+      where.push(`t.executed_at >= $${params.length}`);
+    }
+  }
+  if (toStr) {
+    const end = new Date(toStr);
+    if (!Number.isNaN(end.getTime())) {
+      end.setHours(23, 59, 59, 999);
+      params.push(end);
+      where.push(`t.executed_at <= $${params.length}`);
+    }
+  }
+
+  const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const txRes = await query(
+    `SELECT t.*, b.name AS broker_name, b.email AS broker_email, u.name AS user_name, u.email AS user_email,
+            s.current_price AS stock_current_price, s.currency AS stock_currency
+     FROM transactions t
+     JOIN brokers b ON b.id = t.broker_id
+     JOIN users u ON u.id = t.user_id
+     LEFT JOIN stocks s ON s.id = t.stock_id
+     ${clause}
+     ORDER BY t.executed_at DESC, t.id DESC
+     LIMIT 1000`,
+    params
+  );
+
+  // Determine users whose full history & open holdings we need for exact weighted-avg P&L
+  const userIdsFromTx = [...new Set(txRes.rows.map((r) => r.user_id))];
+  const holdingsWhere = ['p.quantity > 0'];
+  const holdingsParams = [];
+  if (userId) {
+    holdingsParams.push(userId);
+    holdingsWhere.push(`p.user_id = $${holdingsParams.length}`);
+  } else if (brokerId) {
+    holdingsParams.push(brokerId);
+    holdingsWhere.push(`EXISTS (SELECT 1 FROM broker_assignments ba WHERE ba.user_id = p.user_id AND ba.broker_id = $${holdingsParams.length})`);
+  } else if (userIdsFromTx.length > 0 && (fromStr || toStr || type)) {
+    holdingsParams.push(userIdsFromTx);
+    holdingsWhere.push(`p.user_id = ANY($${holdingsParams.length}::uuid[])`);
+  }
+  if (stockFilter) {
+    holdingsParams.push(`%${stockFilter}%`);
+    holdingsWhere.push(`(s.symbol ILIKE $${holdingsParams.length} OR s.name ILIKE $${holdingsParams.length})`);
+  }
+
+  const holdingsRes = await query(
+    `SELECT p.user_id, p.stock_id, p.quantity, p.average_buy_price,
+            s.symbol, s.name, s.current_price, s.currency,
+            u.name AS user_name, b.name AS broker_name
+     FROM portfolios p
+     JOIN stocks s ON s.id = p.stock_id
+     JOIN users u ON u.id = p.user_id
+     LEFT JOIN broker_assignments ba ON ba.user_id = p.user_id
+     LEFT JOIN brokers b ON b.id = ba.broker_id
+     WHERE ${holdingsWhere.join(' AND ')}
+     ORDER BY s.symbol ASC`,
+    holdingsParams
+  );
+
+  const relevantUserIds = [...new Set([...userIdsFromTx, ...holdingsRes.rows.map((h) => h.user_id)])];
+  let txPnlById = new Map();
+  if (userIdsFromTx.length > 0) {
+    const allUserTxRes = await query(
+      `SELECT t.*, s.current_price AS stock_current_price, s.currency AS stock_currency
+       FROM transactions t
+       LEFT JOIN stocks s ON s.id = t.stock_id
+       WHERE t.user_id = ANY($1::uuid[])
+       ORDER BY t.executed_at ASC, t.id ASC`,
+      [userIdsFromTx]
+    );
+    const stockPriceMap = new Map();
+    for (const row of allUserTxRes.rows) {
+      if (!stockPriceMap.has(row.stock_id) && row.stock_current_price !== null && row.stock_current_price !== undefined) {
+        stockPriceMap.set(row.stock_id, {
+          currentPrice: Number(row.stock_current_price),
+          currency: row.stock_currency || 'INR',
+        });
+      }
+    }
+    txPnlById = computeMultiUserTxPnl(allUserTxRes.rows, stockPriceMap);
+  }
+
+  const transactions = txRes.rows.map((row) => mapTransaction(row, txPnlById.get(row.id)));
+
+  // Assigned broker map for user summary
+  const assignmentMap = new Map();
+  if (relevantUserIds.length > 0) {
+    const aRes = await query(
+      `SELECT ba.user_id, b.name AS broker_name, u.name AS user_name
+       FROM users u
+       LEFT JOIN broker_assignments ba ON ba.user_id = u.id
+       LEFT JOIN brokers b ON b.id = ba.broker_id
+       WHERE u.id = ANY($1::uuid[])`,
+      [relevantUserIds]
+    );
+    for (const row of aRes.rows) {
+      assignmentMap.set(row.user_id, {
+        userName: row.user_name,
+        brokerName: row.broker_name || 'Unassigned',
+      });
+    }
+  }
+
+  // Aggregate per-stock and per-user P&L using the filtered transactions + matching open holdings
+  const stockMap = new Map();
+  const userMap = new Map();
+
+  const ensureStock = (stockId, symbol, name, currentPrice = 0) => {
+    if (!stockMap.has(stockId)) {
+      stockMap.set(stockId, {
+        stockId,
+        symbol,
+        name,
+        status: 'CLOSED',
+        buyCount: 0,
+        sellCount: 0,
+        boughtQty: 0,
+        soldQty: 0,
+        openQty: 0,
+        currentPrice: Number(currentPrice || 0),
+        totalBoughtAmount: 0,
+        totalSoldAmount: 0,
+        costBasisSold: 0,
+        investedValue: 0,
+        currentValue: 0,
+        realizedPnl: 0,
+        unrealizedPnl: 0,
+      });
+    }
+    const entry = stockMap.get(stockId);
+    if (!entry.currentPrice && currentPrice) entry.currentPrice = Number(currentPrice);
+    return entry;
+  };
+
+  const ensureUser = (uid, fallbackName = '') => {
+    if (!userMap.has(uid)) {
+      const info = assignmentMap.get(uid);
+      userMap.set(uid, {
+        userId: uid,
+        userName: info?.userName || fallbackName || 'User',
+        brokerName: info?.brokerName || 'Unassigned',
+        buyCount: 0,
+        sellCount: 0,
+        totalBoughtAmount: 0,
+        totalSoldAmount: 0,
+        totalCostBasisSold: 0,
+        investedValue: 0,
+        currentValue: 0,
+        realizedPnl: 0,
+        unrealizedPnl: 0,
+        winningSells: 0,
+        losingSells: 0,
+        breakEvenSells: 0,
+      });
+    }
+    return userMap.get(uid);
+  };
+
+  let buyCount = 0;
+  let sellCount = 0;
+  let totalBoughtAmount = 0;
+  let totalSoldAmount = 0;
+  let totalCostBasisSold = 0;
+  let totalRealizedPnl = 0;
+  let winningSells = 0;
+  let losingSells = 0;
+  let breakEvenSells = 0;
+
+  for (const tx of transactions) {
+    if (tx.status !== 'completed') continue;
+    const st = ensureStock(tx.stockId, tx.stockSymbol, tx.stockName, tx.currentPrice || 0);
+    const u = ensureUser(tx.userId, tx.userName);
+
+    if (tx.type === 'BUY') {
+      buyCount += 1;
+      totalBoughtAmount = round2(totalBoughtAmount + tx.totalAmount);
+      st.buyCount += 1;
+      st.boughtQty += tx.quantity;
+      st.totalBoughtAmount = round2(st.totalBoughtAmount + tx.totalAmount);
+      u.buyCount += 1;
+      u.totalBoughtAmount = round2(u.totalBoughtAmount + tx.totalAmount);
+    } else if (tx.type === 'SELL') {
+      const cost = Number(tx.costBasis || 0);
+      const rPnl = Number(tx.realizedPnl || 0);
+      sellCount += 1;
+      totalSoldAmount = round2(totalSoldAmount + tx.totalAmount);
+      totalCostBasisSold = round2(totalCostBasisSold + cost);
+      totalRealizedPnl = round2(totalRealizedPnl + rPnl);
+
+      st.sellCount += 1;
+      st.soldQty += tx.quantity;
+      st.totalSoldAmount = round2(st.totalSoldAmount + tx.totalAmount);
+      st.costBasisSold = round2(st.costBasisSold + cost);
+      st.realizedPnl = round2(st.realizedPnl + rPnl);
+
+      u.sellCount += 1;
+      u.totalSoldAmount = round2(u.totalSoldAmount + tx.totalAmount);
+      u.totalCostBasisSold = round2(u.totalCostBasisSold + cost);
+      u.realizedPnl = round2(u.realizedPnl + rPnl);
+
+      if (rPnl > 0) { winningSells += 1; u.winningSells += 1; }
+      else if (rPnl < 0) { losingSells += 1; u.losingSells += 1; }
+      else { breakEvenSells += 1; u.breakEvenSells += 1; }
+    }
+  }
+
+  let investedValue = 0;
+  let currentValue = 0;
+  // When explicitly filtering SELL only, open holdings aren't part of SELL filter rows unless desired; keep consistent at 0
+  const includeHoldings = type !== 'SELL';
+  if (includeHoldings) {
+    for (const h of holdingsRes.rows) {
+      const qty = Number(h.quantity || 0);
+      const avg = Number(h.average_buy_price || 0);
+      const cur = Number(h.current_price || 0);
+      const inv = round2(qty * avg);
+      const val = round2(qty * cur);
+      const unrl = round2(val - inv);
+
+      investedValue = round2(investedValue + inv);
+      currentValue = round2(currentValue + val);
+
+      const st = ensureStock(h.stock_id, h.symbol, h.name, cur);
+      st.status = 'OPEN';
+      st.openQty += qty;
+      st.investedValue = round2(st.investedValue + inv);
+      st.currentValue = round2(st.currentValue + val);
+      st.unrealizedPnl = round2(st.unrealizedPnl + unrl);
+
+      const u = ensureUser(h.user_id, h.user_name);
+      u.investedValue = round2(u.investedValue + inv);
+      u.currentValue = round2(u.currentValue + val);
+      u.unrealizedPnl = round2(u.unrealizedPnl + unrl);
+    }
+  }
+
+  const stockSummary = [...stockMap.values()]
+    .map((st) => {
+      const realizedPnlPercent = st.costBasisSold > 0 ? round2((st.realizedPnl / st.costBasisSold) * 100) : 0;
+      const unrealizedPnlPercent = st.investedValue > 0 ? round2((st.unrealizedPnl / st.investedValue) * 100) : 0;
+      const totalPnl = round2(st.realizedPnl + st.unrealizedPnl);
+      const basis = round2(st.costBasisSold + st.investedValue);
+      const totalPnlPercent = basis > 0 ? round2((totalPnl / basis) * 100) : 0;
+      return { ...st, realizedPnlPercent, unrealizedPnlPercent, totalPnl, totalPnlPercent };
+    })
+    .sort((a, b) => Math.abs(b.totalPnl) - Math.abs(a.totalPnl) || a.symbol.localeCompare(b.symbol));
+
+  const userSummary = [...userMap.values()]
+    .map((u) => {
+      const realizedPnlPercent = u.totalCostBasisSold > 0 ? round2((u.realizedPnl / u.totalCostBasisSold) * 100) : 0;
+      const unrealizedPnlPercent = u.investedValue > 0 ? round2((u.unrealizedPnl / u.investedValue) * 100) : 0;
+      const totalPnl = round2(u.realizedPnl + u.unrealizedPnl);
+      const basis = round2(u.totalCostBasisSold + u.investedValue);
+      const totalPnlPercent = basis > 0 ? round2((totalPnl / basis) * 100) : 0;
+      const winRate = u.sellCount > 0 ? round2((u.winningSells / u.sellCount) * 100) : 0;
+      return {
+        ...u,
+        totalTrades: u.buyCount + u.sellCount,
+        realizedPnlPercent,
+        unrealizedPnlPercent,
+        totalPnl,
+        totalPnlPercent,
+        winRate,
+      };
+    })
+    .sort((a, b) => Math.abs(b.totalPnl) - Math.abs(a.totalPnl) || a.userName.localeCompare(b.userName));
+
+  const unrealizedPnl = round2(currentValue - investedValue);
+  const unrealizedPnlPercent = investedValue > 0 ? round2((unrealizedPnl / investedValue) * 100) : 0;
+  const realizedPnlPercent = totalCostBasisSold > 0 ? round2((totalRealizedPnl / totalCostBasisSold) * 100) : 0;
+  const totalPnl = round2(totalRealizedPnl + unrealizedPnl);
+  const totalCapitalBasis = round2(totalCostBasisSold + investedValue);
+  const totalPnlPercent = totalCapitalBasis > 0 ? round2((totalPnl / totalCapitalBasis) * 100) : 0;
+  const winRate = sellCount > 0 ? round2((winningSells / sellCount) * 100) : 0;
+
+  return {
+    filters: { userId, brokerId, type, stock: stockFilter, from: fromStr, to: toStr },
+    summary: {
+      totalTrades: buyCount + sellCount,
+      buyCount,
+      sellCount,
+      totalBoughtAmount,
+      totalSoldAmount,
+      totalCostBasisSold,
+      investedValue,
+      currentValue,
+      realizedPnl: totalRealizedPnl,
+      realizedPnlPercent,
+      unrealizedPnl,
+      unrealizedPnlPercent,
+      totalPnl,
+      totalPnlPercent,
+      winningSells,
+      losingSells,
+      breakEvenSells,
+      winRate,
+    },
+    transactions,
+    stockSummary,
+    userSummary,
+  };
+}
 
 export const getAdminDashboard = asyncHandler(async (_req, res) => {
   const [countsRes, recentTxRes, brokerStatsRes, recentLogsRes, schedRes] = await Promise.all([
@@ -502,6 +830,62 @@ export const listAdminTransactions = asyncHandler(async (req, res) => {
   }
 
   res.json({ success: true, data: r.rows.map((row) => mapTransaction(row, txPnlById.get(row.id))) });
+});
+
+export const getAdminPnlReport = asyncHandler(async (req, res) => {
+  const report = await buildAdminPnlReport(req.query);
+  res.json({ success: true, data: report });
+});
+
+export const exportAdminPnlReport = asyncHandler(async (req, res) => {
+  const format = String(req.query.format || 'xlsx').toLowerCase() === 'csv' ? 'csv' : 'xlsx';
+  const section = ['transactions', 'stocks', 'users'].includes(String(req.query.section || '').toLowerCase())
+    ? String(req.query.section).toLowerCase()
+    : 'transactions';
+
+  const report = await buildAdminPnlReport(req.query);
+  const dateTag = new Date().toISOString().slice(0, 10);
+
+  let brokerLabel = 'All Brokers';
+  let userLabel = 'All Users';
+  if (report.filters.brokerId) {
+    const bRes = await query('SELECT name FROM brokers WHERE id = $1 LIMIT 1', [report.filters.brokerId]);
+    if (bRes.rows[0]?.name) brokerLabel = bRes.rows[0].name;
+  }
+  if (report.filters.userId) {
+    const uRes = await query('SELECT name FROM users WHERE id = $1 LIMIT 1', [report.filters.userId]);
+    if (uRes.rows[0]?.name) userLabel = uRes.rows[0].name;
+  }
+
+  await logBrokerActivity({
+    broker: req.user,
+    action: 'EXPORT',
+    entityType: 'pnl_report',
+    entityId: `${format}:${section}`,
+    description: `Admin exported ${section} Profit & Loss report as ${format.toUpperCase()} (${report.transactions.length} trade rows).`,
+  });
+
+  if (format === 'csv') {
+    const csv = buildPnlCsv(report, section);
+    const filename = `arthx-pnl-${section}-${dateTag}.csv`;
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.status(200).send(`\uFEFF${csv}`);
+    return;
+  }
+
+  const buffer = await buildPnlWorkbookBuffer(report, {
+    adminName: req.user?.name || req.user?.email || 'Admin',
+    filters: {
+      ...report.filters,
+      brokerLabel,
+      userLabel,
+    },
+  });
+  const filename = `arthx-pnl-report-${dateTag}.xlsx`;
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.status(200).send(Buffer.from(buffer));
 });
 
 export const getTradingSchedule = asyncHandler(async (_req, res) => {

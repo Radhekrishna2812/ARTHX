@@ -18,6 +18,8 @@ router.patch('/brokers/:id/status', adminController.toggleAdminBrokerStatus);
 router.get('/assignments', adminController.listAssignments);
 router.post('/assignments', adminController.assignUserToBroker);
 router.get('/transactions', adminController.listAdminTransactions);
+router.get('/pnl', adminController.getAdminPnlReport);
+router.get('/pnl/export', adminController.exportAdminPnlReport);
 router.get('/schedule', adminController.getTradingSchedule);
 router.put('/schedule', adminController.updateTradingSchedule);
 router.get('/fluctuation', adminController.getFluctuationControl);

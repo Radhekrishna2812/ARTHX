@@ -117,7 +117,7 @@ export async function apiRequest(path, options = {}) {
   return payload;
 }
 
-export async function apiDownloadCsv(path, fallbackFilename = 'arthx-report.csv', authRole) {
+export async function apiDownloadFile(path, fallbackFilename = 'arthx-report.csv', authRole) {
   const token = getStoredToken(authRole);
   const response = await fetch(`${API_BASE_URL}${path}`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -148,3 +148,5 @@ export async function apiDownloadCsv(path, fallbackFilename = 'arthx-report.csv'
   a.remove();
   URL.revokeObjectURL(url);
 }
+
+export const apiDownloadCsv = apiDownloadFile;
